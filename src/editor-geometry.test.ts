@@ -235,8 +235,9 @@ describe("elementsAtPoint / cyclePick (issue #52)", () => {
 
   it("a zero-length wall is hit within reach of its single point (#437)", () => {
     const dot = { ...floor, walls: [{ id: "w", x1: 500, y1: 500, x2: 500, y2: 500 }], trackers: [] } as Floor;
-    expect(elementsAtPoint(dot, 506, 508, opts)).toEqual([{ kind: "wall", id: "w" }]);
-    expect(elementsAtPoint(dot, 507, 509, opts)).toEqual([]);
+    // Reach is HIT.wall (14, widened from 11 in the fork for dense plans).
+    expect(elementsAtPoint(dot, 510, 509, opts)).toEqual([{ kind: "wall", id: "w" }]);
+    expect(elementsAtPoint(dot, 509, 511, opts)).toEqual([]);
   });
 
   it("hit areas respect rotation", () => {
@@ -1338,8 +1339,9 @@ describe("picking a skylight (issue #285)", () => {
     // door notices if this line ever stops reading `opts.wallThickness` —
     // narrowing it is as much a regression as widening it.
     expect(elementsAtPoint(withDoor, 200, 200, opts)[0]).toEqual({ kind: "opening", id: "d" });
-    expect(elementsAtPoint(withDoor, 200, 206, opts)[0]).toEqual({ kind: "opening", id: "d" });
-    expect(elementsAtPoint(withDoor, 200, 210, opts).map((s) => s.kind)).not.toContain("opening");
+    // Half the wall (4) plus HIT.pad (7, widened from 4 in the fork).
+    expect(elementsAtPoint(withDoor, 200, 211, opts)[0]).toEqual({ kind: "opening", id: "d" });
+    expect(elementsAtPoint(withDoor, 200, 212, opts).map((s) => s.kind)).not.toContain("opening");
     expect(elementsAtPoint(withDoor, 200, 220, opts).map((s) => s.kind)).not.toContain("opening");
   });
 });
