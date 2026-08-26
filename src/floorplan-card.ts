@@ -199,6 +199,9 @@ import {
   resolveAreaZoom,
   zoomedOverlayScale,
   IDENTITY_ZOOM,
+  floorContentBounds,
+  FIT_FLOOR_PAD,
+  FIT_FLOOR_MAX_SCALE,
   type AreaZoomTransform,
   wallThickness,
   RAILING_WEIGHT,
@@ -598,6 +601,8 @@ export class FloorplanCard extends LitElement {
         throw new Error(`Invalid configuration: "${key}" must be a list`);
     }
     for (const key of ["width", "height", "grid", "rotation", "rotationPortrait", "rotationLandscape", "wallHeight", "wallOpacity"]) {
+      // `rotation` also takes the literal "auto" (fork): see autoPlanRotation.
+      if (key === "rotation" && raw[key] === "auto") continue;
       if (raw[key] != null && typeof raw[key] !== "number")
         throw new Error(`Invalid configuration: "${key}" must be a number`);
     }
@@ -1568,6 +1573,20 @@ export class FloorplanCard extends LitElement {
    * framing all come from this one description, so the layers cannot drift
    * apart.
    */
+  /**
+   * `fitFloor` (fork): frame the floor's own content rather than the whole
+   * shared canvas, so a small floor doesn't read as zoomed way out next to a
+   * big one. Only when no room is zoomed into — a deliberate tap wins. An
+   * empty floor shows the whole canvas.
+   */
+  private _fitFloorZoom(c: FloorplanCardConfig, active: Floor, rot: number, frame: DisplayFrame): AreaZoomTransform {
+    if (c.fitFloor !== true) return IDENTITY_ZOOM;
+    const bounds = floorContentBounds(active);
+    return bounds
+      ? areaZoomTransform(bounds, c.width, c.height, rot, FIT_FLOOR_PAD, FIT_FLOOR_MAX_SCALE, undefined, frame)
+      : IDENTITY_ZOOM;
+  }
+
   private _frame(c: FloorplanCardConfig, rot: number, activeFloor?: Floor, renderHass?: RenderHass): DisplayFrame {
     const active = activeFloor ?? this._activeFloor(c);
     const width = cssNumber(c.width, DEFAULT_WIDTH);
@@ -3292,7 +3311,7 @@ export class FloorplanCard extends LitElement {
         resolveAreaZoom(zoomedArea),
         frame
       )
-      : IDENTITY_ZOOM;
+      : this._fitFloorZoom(c, active, rot, frame);
     // A free zoom (issue #446) replaces the room's framing while it lasts;
     // everything below — the wrapper, the overlay's counter-scale, the
     // zoom-out button — reads this one value either way.
