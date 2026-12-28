@@ -6,7 +6,7 @@ import type { SelKind } from "./editor-geometry";
 import {
   type FormSpec, openingForm, furnitureForm, areaForm, areaNameForm, trackerForm,
   itemEntityForm, itemIdentityForm, itemShowStateForm, itemLabelForm, itemBadgeForm,
-  itemEffectsForm, itemBehaviourForm, itemGroup7aForm, projectForm, projectDisplayForm,
+  itemEffectsForm, itemBehaviourForm, itemGroup7aForm, itemRoomForm, projectForm, projectDisplayForm,
   projectSkinForm, projectRoomTintsForm, projectDeadSpaceForm, projectSunForm, projectReliefForm,
   projectReplayForm, projectPressForm, floorImageForm,
   wallForm, textForm,
@@ -127,7 +127,8 @@ describe("direct inspector categories", () => {
     c.floors![0].items = [item];
     const editor = await mount(c, "item");
     await expectEveryFieldOnce(editor, [itemEntityForm(item), itemIdentityForm(item), itemShowStateForm(item),
-      itemLabelForm(item), itemBadgeForm(item), itemEffectsForm(item), itemBehaviourForm(item), itemGroup7aForm(item)]);
+      itemLabelForm(item), itemBadgeForm(item), itemEffectsForm(item), itemBehaviourForm(item), itemGroup7aForm(item),
+      itemRoomForm(item)]);
   });
 
   it.each([false, true])("keeps project settings reachable with conditional options enabled: %s", async (enabled) => {

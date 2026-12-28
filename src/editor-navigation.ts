@@ -48,6 +48,8 @@ export const SELECTION_PAGES: Record<SelKind, readonly InspectorPage[]> = {
     { id: "appearance", label: "Style", hint: "Labels, badges, colors and effects", groups: ["Label", "Badge", "Color", "Effects"] },
     actions,
     visibility,
+    // Fork: FloorItem.follow from the editor.
+    { id: "room", label: "Room", hint: "Follow a room-presence sensor", groups: ["Room tracking"] },
   ],
   area: [properties, { id: "sensor", label: "Sensors", hint: "Sensors and room devices", groups: ["What it reads", "Color", "Home Assistant area"] }, actions],
   roof: [properties],
