@@ -10,6 +10,8 @@ async function mount(extra: Partial<FloorplanCardConfig> = {}) {
   const card = document.createElement("easy-floorplan-card") as FloorplanCard;
   card.setConfig({
     type: "custom:easy-floorplan-card", width: 400, height: 200,
+    // Geometry is measured against the whole canvas.
+    fitFloor: false,
     floors: [{
       id: "ground", name: "Ground", walls: [], openings: [], furniture: [], texts: [], trackers: [],
       image: "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='400' height='200'%3E%3Crect width='400' height='200' fill='teal'/%3E%3C/svg%3E",

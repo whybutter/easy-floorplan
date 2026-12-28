@@ -41,6 +41,8 @@ async function mount(items: FloorItem[], walls: Wall[] = [], extra: Partial<Floo
     type: "custom:easy-floorplan-card",
     width: 1000,
     height: 600,
+    // Geometry is measured against the whole canvas.
+    fitFloor: false,
     ...extra,
     floors: [{
       id: "f1", name: "Floor 1", walls, openings: [], texts: [], furniture: [], trackers: [], areas: [],

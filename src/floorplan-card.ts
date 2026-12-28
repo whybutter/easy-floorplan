@@ -1576,11 +1576,11 @@ export class FloorplanCard extends LitElement {
   /**
    * `fitFloor` (fork): frame the floor's own content rather than the whole
    * shared canvas, so a small floor doesn't read as zoomed way out next to a
-   * big one. Only when no room is zoomed into — a deliberate tap wins. An
-   * empty floor shows the whole canvas.
+   * big one. On by default; `fitFloor: false` opts out. Only when no room is
+   * zoomed into — a deliberate tap wins. An empty floor shows the whole canvas.
    */
   private _fitFloorZoom(c: FloorplanCardConfig, active: Floor, rot: number, frame: DisplayFrame): AreaZoomTransform {
-    if (c.fitFloor !== true) return IDENTITY_ZOOM;
+    if (c.fitFloor === false) return IDENTITY_ZOOM;
     const bounds = floorContentBounds(active);
     return bounds
       ? areaZoomTransform(bounds, c.width, c.height, rot, FIT_FLOOR_PAD, FIT_FLOOR_MAX_SCALE, undefined, frame)
@@ -3826,7 +3826,11 @@ export class FloorplanCard extends LitElement {
         )}
           </div>
           </div>
-          ${zoom.scale > 1
+          ${
+        // Only for a zoom someone asked for (a tapped room or a free zoom),
+        // not fitFloor's automatic frame: that isn't this button's to undo,
+        // and it would show with nothing to do (fork).
+        zoom.scale > 1 && (zoomedArea || zoom === this._viewZoom)
         ? html`<button
                 class="zoom-out"
                 title="Zoom out"

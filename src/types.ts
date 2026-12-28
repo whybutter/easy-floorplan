@@ -2653,10 +2653,9 @@ export interface FloorplanCardConfig extends LovelaceCardConfig {
    * as "zoomed way out" next to it. On, the floor with nothing tapped into it
    * (see `zoomedArea`) auto-frames its own walls/areas/furniture/items/etc.
    * instead, via the same {@link areaZoomTransform} zoom-to-room already uses.
-   * A floor with nothing on it yet just shows the full canvas. Off by
-   * default: existing plans that rely on every floor sharing one exact scale
-   * (e.g. a background image traced at canvas size) should not change shape
-   * on upgrade.
+   * A floor with nothing on it yet just shows the full canvas. On by
+   * default (fork); set `false` for plans that rely on every floor sharing
+   * one exact scale, e.g. a background image traced at canvas size.
    */
   fitFloor?: boolean;
   /**
