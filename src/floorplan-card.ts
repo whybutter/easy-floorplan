@@ -3808,7 +3808,7 @@ export class FloorplanCard extends LitElement {
           // editor still draws them, dimmed, so they stay editable.
           active.items.filter(
             (it) =>
-              (!it.follow || !!follow.get(it)) &&
+              (!follow.has(it) || !!follow.get(it)) &&
               !itemHiddenWhenInactive(
                 it,
                 it.entity ? renderHass?.states[it.entity]?.state : undefined,

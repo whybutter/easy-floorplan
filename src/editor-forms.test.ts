@@ -15,6 +15,7 @@ import {
   openingForm,
   formSlice,
   itemEntityForm,
+  itemRoomForm,
   itemIdentityForm,
   itemShowStateForm,
   itemLabelForm,
@@ -3305,5 +3306,26 @@ describe("zoom controls in the display form (issue #446)", () => {
     expect(
       projectDisplayForm({ ...base, zoomControls: true }).toPatch({ zoomControls: false })
     ).toEqual({ zoomControls: undefined });
+  });
+});
+
+describe("itemRoomForm (fork)", () => {
+  const base = { id: "p", entity: "person.p", x: 1, y: 2 } as FloorItem;
+  it("writes follow and drops the legacy fields", () => {
+    const f = itemRoomForm({ ...base, roomEntity: "device_tracker.phone", roomAttribute: "area" } as FloorItem);
+    expect(f.data).toMatchObject({ followEntity: "device_tracker.phone", followAttribute: "area" });
+    expect(f.toPatch(normalizeFormPatch({ followSpacing: 30 }, f.fields))).toEqual({
+      follow: { entity: "device_tracker.phone", attribute: "area", spacing: 30 },
+      roomEntity: undefined,
+      roomAttribute: undefined,
+    });
+  });
+  it("keeps explicit positions, and clearing the entity removes follow", () => {
+    const it = { ...base, follow: { entity: "sensor.a", at: { Kitchen: { x: 1, y: 1 } } } } as FloorItem;
+    const f = itemRoomForm(it);
+    expect(f.toPatch(normalizeFormPatch({ followAttribute: "area" }, f.fields)).follow).toEqual({
+      entity: "sensor.a", at: { Kitchen: { x: 1, y: 1 } }, attribute: "area",
+    });
+    expect(f.toPatch(normalizeFormPatch({ followEntity: "" }, f.fields)).follow).toBeUndefined();
   });
 });

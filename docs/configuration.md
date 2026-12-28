@@ -469,8 +469,9 @@ domain stays raw.
 
 ### Follow a room
 
-**YAML only.** Add `follow` to a device in `items`. On a plan with `floors:`,
-put the device in the `items` list of the floor where it should appear.
+Add `follow` to a device in `items`, or set it in the editor under the device's
+**Room tracking** group (entity, attribute and spacing; `at` is YAML only). On a plan
+with `floors:`, put the device in the `items` list of the floor where it should appear.
 
 `follow` moves a device to whichever room an entity names: a room-presence sensor
 (Bermuda, ESPresense, a vacuum's "current room") whose state is a room's name. With a
@@ -489,6 +490,7 @@ items:
       at:                                          # optional: exact spot for a state
         Garage: { x: 210, 'y': 160 }
       spacing: 44                                  # gap when several share a room
+      # attribute: area                            # read an attribute instead of the state
     visibility:
       - { condition: state, entity: person.florian, state: home }
 ```
@@ -498,6 +500,9 @@ items:
 - The device sits at the label point of the [area](#area) whose `name` (or `id`) matches the
   state, ignoring case, or at the `at` position given for that state. Keep the device's
   `x` and [quoted `'y'`](#writing-coordinates-in-yaml) even though `follow` positions the badge.
+- `attribute` reads that attribute of the entity instead of its state. Bermuda's
+  `device_tracker` entities report `home`/`not_home` as their state and the room in
+  their `area` attribute: `follow: { entity: device_tracker.florian_phone, attribute: area }`.
 - A state that names no room (`unknown`, `not_home`, a room this plan doesn't have) hides
   the device. Add a `visibility` condition to show it only while the person is home.
 - Devices in the same room line up side by side around its point, in list order.

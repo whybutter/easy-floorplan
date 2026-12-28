@@ -74,6 +74,7 @@ import {
   DEFAULT_RIPPLE_WIDTH,
   DEFAULT_WIDTH,
   DEFAULT_HEIGHT,
+  itemFollow,
 } from "./types";
 import { cssColor, cssColorOr, cssNumber, cssIdent, cssEntityId, cssIcon } from "./css-safe";
 import { actionTargetEntity, hasAction } from "./actions";
@@ -229,7 +230,8 @@ export function collectWatchedEntities(c: FloorplanCardConfig): Set<string> {
     for (const it of f.items) {
       if (it.entity) ids.add(it.entity);
       // The room a device follows (FloorItem.follow).
-      if (it.follow?.entity) ids.add(it.follow.entity);
+      const follow = itemFollow(it);
+      if (follow?.entity) ids.add(follow.entity);
       // Every reading beyond the device's own state (issue #180), legacy
       // second entity included — one pool, so one loop. Same trap as the
       // opening's second leaf above: miss one and that line of the label is

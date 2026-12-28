@@ -278,6 +278,7 @@ import {
   itemBadgeForm,
   itemEffectsForm,
   itemBehaviourForm,
+  itemRoomForm,
   itemHasRipple,
   normalizeFormPatch,
   openingForm,
@@ -9278,6 +9279,7 @@ export class FloorplanCardEditor extends LitElement {
           : nothing}
         ${this._renderGroup("Behavior", this._renderForm(itemBehaviourForm(it), apply))}
         ${this._renderGroup("Visibility", html`${this._renderForm(itemGroup7aForm(it), apply)}${this._renderItemVisibility(it)}`)}
+        ${this._renderGroup("Room tracking", this._renderForm(itemRoomForm(it), apply))}
       `;
     }
 

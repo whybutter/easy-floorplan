@@ -6,22 +6,34 @@
  *
  * Pure functions only, for the node suite; the card applies the result.
  */
-import type { Area, FloorItem, RenderHass } from "./types";
+import type { Area, FloorItem, FollowRoom, RenderHass } from "./types";
+import { itemFollow } from "./types";
+
+export { itemFollow };
 import { areaLabelPoint } from "./render";
 
 export const DEFAULT_FOLLOW_SPACING = 44;
 
 const norm = (s: string) => s.trim().toLowerCase();
 
+/** The room name the follow entity reports: its state, or the chosen attribute. */
+function followState(f: FollowRoom, hass: Pick<RenderHass, "states"> | undefined): string | undefined {
+  const st = hass?.states[f.entity];
+  if (!st) return undefined;
+  if (!f.attribute) return st.state;
+  const v = (st as { attributes?: Record<string, unknown> }).attributes?.[f.attribute];
+  return typeof v === "string" || typeof v === "number" ? String(v) : undefined;
+}
+
 /** Where a following device's room is, or null when its state names none. */
 export function followTarget(
-  item: Pick<FloorItem, "follow">,
+  item: Pick<FloorItem, "follow" | "roomEntity" | "roomAttribute">,
   areas: readonly Area[] | undefined,
   hass: Pick<RenderHass, "states"> | undefined,
 ): { key: string; x: number; y: number } | null {
-  const f = item.follow;
+  const f = itemFollow(item);
   if (!f?.entity) return null;
-  const state = hass?.states[f.entity]?.state;
+  const state = followState(f, hass);
   if (state === undefined || state === "") return null;
   const at = f.at ?? {};
   const exact = at[state] ?? Object.entries(at).find(([k]) => norm(k) === norm(state))?.[1];
@@ -47,7 +59,7 @@ export function followPositions(
   const out = new Map<FloorItem, { x: number; y: number } | null>();
   const groups = new Map<string, { item: FloorItem; x: number; y: number }[]>();
   for (const it of items) {
-    if (!it.follow) continue;
+    if (!itemFollow(it)) continue;
     const t = followTarget(it, areas, hass);
     if (!t) {
       out.set(it, null);
@@ -60,7 +72,7 @@ export function followPositions(
   for (const g of groups.values()) {
     // One gap per room: the first device's spacing, so mixed spacings still
     // line up evenly.
-    const first = g[0].item.follow?.spacing;
+    const first = itemFollow(g[0].item)?.spacing;
     const gap = Number.isFinite(first) ? Number(first) : DEFAULT_FOLLOW_SPACING;
     g.forEach((m, i) => {
       out.set(m.item, { x: m.x + (i - (g.length - 1) / 2) * gap, y: m.y });

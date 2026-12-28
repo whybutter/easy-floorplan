@@ -51,6 +51,8 @@ import {
   DEFAULT_OFFLINE_STYLE,
   DEFAULT_RIPPLE_DIRECTION,
   DEFAULT_RIPPLE_WIDTH,
+  itemFollow,
+  type FollowRoom,
 } from "./types";
 import {
   DEFAULT_LABEL_SIZE,
@@ -1336,6 +1338,57 @@ export function itemEntityForm(it: FloorItem, areaScope?: AreaEntityScope): Form
     ],
     data: { entity: it.entity ?? "", attribute: it.attribute ?? "" },
     toPatch: identity,
+  };
+}
+
+/**
+ * Room tracking (fork): the device's {@link FloorItem.follow} settings, so a
+ * device can be set to follow a room-presence entity from the editor.
+ * Deliberately a separate entity from the one the badge reads: the device you
+ * want to see (a person, a phone) is often not the entity that reports where
+ * it is. Writes `follow` and drops the old `roomEntity`/`roomAttribute`
+ * spelling; clearing the entity removes `follow` altogether.
+ */
+export function itemRoomForm(it: FloorItem): FormSpec {
+  const cur = itemFollow(it);
+  return {
+    fields: [
+      {
+        name: "followEntity",
+        label: "Follow room of",
+        helper: "Place this device in whichever room this entity names (e.g. a Bermuda or ESPresense area sensor), instead of a fixed point",
+        selector: { entity: {} },
+      },
+      {
+        name: "followAttribute",
+        label: "Room attribute",
+        helper: "Read this attribute instead of the state (Bermuda's device_tracker entities use \"area\")",
+        selector: { attribute: { entity_id: cur?.entity } },
+      },
+      {
+        name: "followSpacing",
+        label: "Spacing",
+        helper: "Gap between devices sharing a room",
+        selector: { number: { min: 0, mode: "box" } },
+      },
+    ],
+    data: {
+      followEntity: cur?.entity ?? "",
+      followAttribute: cur?.attribute ?? "",
+      followSpacing: cur?.spacing,
+    },
+    toPatch: (patch) => {
+      const next: Partial<FollowRoom> = { ...cur };
+      if ("followEntity" in patch) next.entity = patch.followEntity as string | undefined;
+      if ("followAttribute" in patch) next.attribute = patch.followAttribute as string | undefined;
+      if ("followSpacing" in patch) next.spacing = patch.followSpacing as number | undefined;
+      for (const k of Object.keys(next) as (keyof FollowRoom)[]) if (next[k] === undefined) delete next[k];
+      return {
+        follow: next.entity ? (next as FollowRoom) : undefined,
+        roomEntity: undefined,
+        roomAttribute: undefined,
+      };
+    },
   };
 }
 

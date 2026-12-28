@@ -64,3 +64,21 @@ describe("follow spacing", () => {
     expect(m.get(c)).toEqual({ x: 70, y: 50 });
   });
 });
+
+describe("follow.attribute and the legacy roomEntity spelling (fork)", () => {
+  const bermuda = (attrs: Record<string, unknown>) =>
+    ({ states: { "device_tracker.phone": { state: "home", attributes: attrs } } }) as never;
+  it("reads the room from an attribute when one is named", () => {
+    const it = person("p", "device_tracker.phone", { attribute: "area" });
+    expect(followTarget(it, areas, bermuda({ area: "Kitchen" }))).toEqual({ key: "area:k", x: 50, y: 50 });
+  });
+  it("hides the device when the attribute is missing", () => {
+    const it = person("p", "device_tracker.phone", { attribute: "area" });
+    expect(followTarget(it, areas, bermuda({}))).toBeNull();
+  });
+  it("reads roomEntity/roomAttribute when follow is unset", () => {
+    const it = { id: "p", entity: "person.p", x: 5, y: 5, roomEntity: "device_tracker.phone", roomAttribute: "area" } as FloorItem;
+    expect(followTarget(it, areas, bermuda({ area: "guest room" }))).toEqual({ key: "area:g", x: 250, y: 50 });
+    expect(followPositions([it], areas, bermuda({ area: "nowhere" })).get(it)).toBeNull();
+  });
+});

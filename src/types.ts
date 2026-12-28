@@ -747,10 +747,28 @@ export interface ItemReading {
  */
 export type LabelPosition = "below" | "left" | "right" | "above" | "auto";
 
+/**
+ * The device's follow settings: `follow`, or the fork's older
+ * `roomEntity`/`roomAttribute` spelling when only that is set.
+ */
+export function itemFollow(
+  item: Pick<FloorItem, "follow" | "roomEntity" | "roomAttribute">,
+): FollowRoom | undefined {
+  if (item.follow) return item.follow;
+  if (!item.roomEntity) return undefined;
+  return { entity: item.roomEntity, ...(item.roomAttribute ? { attribute: item.roomAttribute } : {}) };
+}
+
 /** See {@link FloorItem.follow}. */
 export interface FollowRoom {
   /** Entity whose state is the room's name (or a key of `at`). */
   entity: string;
+  /**
+   * Read this attribute of `entity` instead of its state (fork). Bermuda's
+   * `device_tracker` entities carry the room in an `area` attribute while
+   * their state is just home/not_home.
+   */
+  attribute?: string;
   /** Explicit position per state, checked before the room names. */
   at?: Record<string, { x: number; y: number }>;
   /** Gap between devices sharing a room, canvas units. Default 44. */
@@ -904,6 +922,13 @@ export interface FloorItem {
    * floats in the room they are in.
    */
   follow?: FollowRoom;
+  /**
+   * @deprecated Old fork spelling of {@link follow}`.entity`; still read when
+   * `follow` is unset (see `itemFollow`), and the editor rewrites it as `follow`.
+   */
+  roomEntity?: string;
+  /** @deprecated Old fork spelling of {@link follow}`.attribute`. */
+  roomAttribute?: string;
   /**
    * Which of this device's own entities the badge reads while
    * `badgeContent: "value"` (issue #136) — the main `entity`, or one of its
