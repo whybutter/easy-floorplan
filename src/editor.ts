@@ -1,7 +1,13 @@
+import { planFinish, sideLabel, wallTextures, finish } from "./wall-finish";
 import { LitElement, html, css, svg, nothing, type TemplateResult, type PropertyValues } from "lit";
 import { customElement, property, state, query } from "lit/decorators.js";
+import { AREA_PROJECT_PAGES, PROJECT_PAGES, SELECTION_PAGES, type InspectorPage } from "./editor-navigation";
+import { editorWorkspaceStyles } from "./editor-workspace-styles";
 import { repeat } from "lit/directives/repeat.js";
 import { keyed } from "lit/directives/keyed.js";
+import { validateYCoordinates } from "./config-coordinates";
+import { floorSwitcherClasses, floorSwitcherStyles } from "./floor-switcher";
+import { floorSummaryShown } from "./floor-summary";
 import type {
   HomeAssistant,
   FloorplanCardConfig,
@@ -19,9 +25,23 @@ import type {
   Area,
   AreaPoint,
   HaAreaInfo,
+  RectAreaSide,
   StateColorRule,
   OverlayScale,
+  PaletteColor,
+  Roof,
+  FloorInfoPanel,
+  FloorInfoPanelMetric,
+  VisibilityCondition,
 } from "./types";
+import { isFurnitureVisible, isItemVisible } from "./furniture-visibility";
+
+const EMPTY_VISIBILITY: VisibilityCondition[] = [];
+
+import {
+  resolvePanelAnchor,
+  computeLeaderLinePath,
+} from "./floor-panels";
 import {
   normalizeSymbol,
   symbolCatalog,
@@ -39,10 +59,13 @@ import {
   DEFAULT_WIDTH,
   DEFAULT_HEIGHT,
   DEFAULT_RIPPLE_SIZE,
+  DEFAULT_RIPPLE_DIRECTION,
+  DEFAULT_RIPPLE_WIDTH,
   DEFAULT_TRACKER_DOT_SIZE,
   configsEqual,
   emptyConfig,
   getFloors,
+  floorPanels,
   gridPercentToSnap,
   makeFloor,
   haFloorsOf,
@@ -56,21 +79,38 @@ import {
   trackerPresenceDetected,
   uid,
   DEFAULT_GLOW_RADIUS,
+  MIN_STRIP_LENGTH,
+  RECT_AREA_SIDES,
 } from "./types";
 import {
   WALL_THICKNESS,
   renderOpening,
   renderWallMask,
   imageFitRatio,
+  floorImage,
+  hassDarkMode,
   editorGlowPaint,
   renderGlow,
+  renderStripLine,
+  stripFromEnds,
+  stripOutline,
+  stripRun,
+  spotCone,
+  conePoints,
   resolveOpeningAmount,
   openingIsActive,
+  openingIsPassage,
+  openingIsSkylight,
+  openingHitSize,
+  skylightWidth,
   wallsLightPassesThrough,
+  wallsThatBlock,
+  isRailing,
   glowClearSpan,
   openingHasTwoLeaves,
   secondLeafOf,
   renderGlowMask,
+  floorSwitcherAnchor,
   openingDefaultOpen,
   openingMotion,
   shutterStyleOf,
@@ -87,9 +127,10 @@ import {
   SHUTTER_MARK_SIZE,
   SHUTTER_MARK_ICON_SIZE,
   hasShutterMark,
-  openingFromDeviceClass,
+  openingDeviceClassPatch,
   renderRipple,
   renderFurniture,
+  shownPieces,
   renderTracker,
   renderArea,
   renderAreaBorder,
@@ -101,9 +142,13 @@ import {
   resolveStateColor,
   entityIsActive,
   lightBadgePaint,
+  itemIsOffline,
   itemRawValue,
   isRippleEntity,
   badgeContentOf,
+  badgePictureOf,
+  badgeFillFraction,
+  renderBadgeFill,
   editorItemLabel,
   badgeValue,
   badgeReading,
@@ -112,49 +157,120 @@ import {
   resolveIconAnimation,
   itemIconSize,
   itemLabelSize,
+  textLabel,
   labelPositionOf,
+  itemLabelColor,
   itemReadings,
   itemHasLabel,
   snapToWall,
   collectWatchedEntities,
   hassRenderInputsChanged,
+  entityNameText,
   wallStrokeStyle,
+  dividerStrokeStyle,
   normalizeOverlayScale,
+  normalizeOverlayMinWidth,
   overlayLength,
+  wallThickness,
+  polygonCentroid,
+  pointInPolygon,
 } from "./render";
+import { autoLabelKey, measureLabelScene, rectToBox, type LabelSide } from "./label-placement";
 import { deadSpacesCached } from "./dead-space";
+import { applyWallFix, wallFindingsCached, type WallFinding } from "./wall-check";
 import { cssColor, cssColorOr, cssNumber, contrastText } from "./css-safe";
-import { skinStyle, skinTokens, SKIN_ACCENT, SKIN_PAPER, SKIN_TEXT, SKIN_WALL } from "./skins";
+import {
+  skinStyle,
+  skinTokens,
+  MAX_SKIN_WALL_WIDTH,
+  SKIN_ACCENT,
+  SKIN_PAPER,
+  SKIN_TEXT,
+  SKIN_WALL,
+} from "./skins";
+import { roomTintPaints, roomTintScheme, roomTintsOf, type RoomTintPaint } from "./room-tints";
+import {
+  paletteStyle,
+  paletteKey,
+  paletteEntries,
+  paletteRef,
+  paletteRefSlug,
+  paletteSlug,
+  resolvePaletteColor,
+  rewritePaletteRefs,
+  MAX_PALETTE,
+} from "./palette";
 import {
   ENDPOINT_SNAP,
   applyDelta,
   areaContainingPoint,
   attachedCorners,
+  stripSideOnWall,
   elementsAtPoint,
   cyclePick,
+  findElement,
+  isLocked,
+  movableSelection,
   elementsInRect,
   layoutPointsInPolygon,
   nearestAreaSnapPoint,
   nearestCorner,
+  rectAreaSideWallSegments,
+  rectAreaSideBoundarySegments,
+  rectAreaClamp,
+  rectAreaEdgeResize,
+  rectAreaHasMinimumSize,
+  rectilinearAreaVertexResize,
+  isValidRectilinearAreaResize,
+  rectAreaVertexResize,
+  RECT_AREA_EPSILON,
+  rectAreaWallId,
+  rectAreaSharedSides,
+  rectAreaSideWalls,
+  isRectArea,
+  isRectilinearArea,
   snapWallEnd,
   type AttachedCorner,
   type OrigPos,
   type Rect,
   type Sel,
   type SelKind,
+  rectAreaPoints,
 } from "./editor-geometry";
-import { applyCardConfig } from "./editor-save";
+import {
+  coupledEdgeResize,
+  coupleRectAreaSharedEdges,
+} from "./area-push-tools";
+import { FrameCoalescer, rafScheduler } from "./frame-coalescer";
+import { applyCardConfig, isNewCard, APPLY_NEW_CARD } from "./editor-save";
 import type { AreaEntityScope } from "./editor-forms";
+import {
+  mergeRectAreaSide,
+  rectAreaEdgeCursor,
+  rectAreaEdgeFraction,
+  rectAreaEdgeModifierClass,
+  rectAreaEdgeSide,
+  splitRectAreaSide,
+  toggleRectAreaSide,
+} from "./area-tools";
+import {
+  applyAreaWallSegmentDrag,
+  removeAreaWallSegment,
+} from "./area-wall-segment-tools";
+import { createDebugLogger } from "./debug";
 import {
   furnitureChoices,
   furnitureLabel,
   areaForm,
+  roofForm,
   areaNameForm,
   diffFormValue,
   floorImageForm,
   furnitureForm,
   isLiveField,
   formSlice,
+  actionFieldNames,
+  actionYamlPatch,
   itemEntityForm,
   itemIdentityForm,
   itemShowStateForm,
@@ -170,7 +286,9 @@ import {
   projectDeadSpaceForm,
   projectDisplayForm,
   projectPressForm,
+  projectReplayForm,
   projectSkinForm,
+  projectRoomTintsForm,
   projectSunForm,
   projectReliefForm,
   textForm,
@@ -181,21 +299,114 @@ import {
   type FormSpec,
 } from "./editor-forms";
 
+import {
+  TRACE_DEFAULT_OPACITY,
+  calibrateTrace,
+  fitTrace,
+  isPdf,
+  loadTraceFile,
+  renderPdfPage,
+  resizeTraceWidth,
+  traceSize,
+  traceTransform,
+  type Point as TracePoint,
+  type TraceTemplate,
+} from "./editor-trace";
+import {
+  ROOMPLAN_MAX_FILE_BYTES,
+  buildRoomPlanImport,
+  parseRoomPlanJson,
+  type ParsedRoomPlan,
+} from "./roomplan-import";
+
+/**
+ * Where the thickness new walls are drawn at is remembered, per browser. It is
+ * how you like to draw, not part of any one plan, so it stays out of the
+ * config — and survives closing the editor, which is when it used to reset.
+ */
+const WALL_THICKNESS_KEY = "easy-floorplan:wall-thickness";
+
+function readWallThickness(): number | undefined {
+  try {
+    const v = Number(localStorage.getItem(WALL_THICKNESS_KEY));
+    return v >= 2 && v <= MAX_SKIN_WALL_WIDTH ? v : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function writeWallThickness(v: number | undefined): void {
+  try {
+    if (v === undefined) localStorage.removeItem(WALL_THICKNESS_KEY);
+    else localStorage.setItem(WALL_THICKNESS_KEY, String(v));
+  } catch {
+    /* storage blocked (private window, previews) — the session still keeps it */
+  }
+}
+
+/** How strongly a reference floor shows under the one being drawn. */
+const REF_FLOOR_OPACITY = 0.3;
+
 const formLabel = (s: FormField): string => s.label;
 const formHelper = (s: FormField): string | undefined => s.helper;
 
-type Tool = "select" | "wall" | "door" | "window" | "tracker" | "area";
-type OverlaySel = { kind: "item" | "text"; id: string };
+type Tool = "select" | "wall" | "door" | "passage" | "window" | "skylight" | "tracker" | "area" | "roof";
+type OverlaySel = { kind: "item" | "text" | "panel"; id: string };
 
 /** Toolbar metadata per tool: mdi icon + label (icons make the modes scannable). */
 const TOOL_META: Record<Tool, { icon: string; label: string }> = {
   select: { icon: "mdi:cursor-default", label: "Select" },
   wall: { icon: "mdi:wall", label: "Wall" },
   door: { icon: "mdi:door", label: "Door" },
+  // Two jambs and the span between them — which is all a passage is, and the
+  // one number it is placed by (issue #309).
+  passage: { icon: "mdi:arrow-expand-horizontal", label: "Passage" },
   window: { icon: "mdi:window-closed-variant", label: "Window" },
+  // Skylight uses home-roof to distinguish from standard windows.
+  skylight: { icon: "mdi:home-roof", label: "Skylight" },
   tracker: { icon: "mdi:crosshairs-gps", label: "Tracker" },
-  area: { icon: "mdi:vector-polygon", label: "Area" },
+  area: { icon: "mdi:vector-polygon", label: "Room" },
+  roof: { icon: "mdi:home-outline", label: "Roof" },
 };
+
+const TOOLS: readonly Tool[] = [
+  "select",
+  "wall",
+  "door",
+  "passage",
+  "window",
+  "skylight",
+  "tracker",
+  "area",
+  "roof",
+];
+
+/**
+ * Where the editor draws the switcher handle before it has been placed.
+ *
+ * An unplaced switcher sits 8px from the plan's top-right — a screen
+ * measurement, which the editor cannot turn into canvas units without knowing
+ * the rendered size. This is the same corner said in canvas units instead:
+ * close enough to reach for, and the moment it is dragged the stored position
+ * is exact. It is only ever a starting grip, never written to the config.
+ */
+const switcherHandleHome = (w: number, h: number) => ({ x: w * 0.93, y: h * 0.08 });
+
+/**
+ * How far the pointer must travel, in canvas units, before a press counts as a
+ * drag rather than a click — the jitter a real click or tap produces.
+ *
+ * Shared by `_applyDrag` and the floor-switcher handle so the two cannot drift:
+ * they were the same number written twice, with one of them comparing `<` and
+ * the other `<=`, so a move of exactly 4 units was a click for an element and a
+ * drag for the switcher.
+ */
+const DRAG_SLOP = 4;
+/** Degrees within which a spot being aimed settles on the nearest 45° (issue #388). */
+const SPOT_AIM_SNAP = 4;
+/** How far inside the plan's edge a spot's aiming handle stays. */
+const SPOT_AIM_INSET = 12;
+const AREA_DRAG_HOLD_MS = 200;
 
 /** Icon shown in the Element header per selected element kind. */
 const SEL_KIND_ICON: Record<SelKind, string> = {
@@ -206,6 +417,8 @@ const SEL_KIND_ICON: Record<SelKind, string> = {
   furniture: "mdi:sofa-outline",
   tracker: "mdi:crosshairs-gps",
   area: "mdi:floor-plan",
+  roof: "mdi:home-outline",
+  panel: "mdi:card-text-outline",
 };
 
 /** Plural label per kind, for the Layers panel — same order as {@link PICK_ORDER}. */
@@ -217,10 +430,12 @@ const LAYER_LABEL: Record<SelKind, string> = {
   wall: "Walls",
   tracker: "Trackers",
   area: "Areas",
+  roof: "Roofs",
+  panel: "Callout panels",
 };
 
 /** Panel order for the Layers popover — most-specific (safest to leave on top) first. */
-const LAYER_ORDER: SelKind[] = ["item", "text", "opening", "furniture", "wall", "tracker", "area"];
+const LAYER_ORDER: SelKind[] = ["item", "text", "panel", "opening", "furniture", "wall", "tracker", "roof", "area"];
 
 interface Drag {
   /** The element under the pointer (drives snapping); the whole selection moves with it. */
@@ -233,6 +448,28 @@ interface Drag {
   endpoint?: 1 | 2;
   /** Set when dragging a single Area vertex handle (index into its `points`). */
   areaVertex?: number;
+  /** Set when dragging a single Area edge handle (index into its edges). */
+  areaEdge?: number;
+  /** Modifier-drag editing for a rectangular side-wall segment. */
+  sideWallSegment?: {
+    areaId: string;
+    side: RectAreaSide;
+    segmentIndex: number;
+    mode: "segment" | "start" | "end";
+    start: number;
+    end: number;
+    lastPointer: { x: number; y: number };
+    state: "wall" | "divider";
+  };
+  /** Set when dragging one end of an LED strip device (issue #298). */
+  stripEnd?: 1 | 2;
+  /** Set when dragging a spot's aiming handle (issue #388). */
+  spotAim?: boolean;
+  /**
+   * Whether this strip drag may choose the lit side — only while the device
+   * has none of its own, so a side someone picked is never overridden.
+   */
+  stripAutoSide?: boolean;
   /**
    * Endpoints of *other* walls that coincide with the dragged wall's
    * corner(s) and stretch along with it (issue #30). Hold Alt to detach and
@@ -245,6 +482,36 @@ interface Drag {
   snapshot?: FloorplanCardConfig;
   /** The redo stack as it stood before the drag's history push cleared it. */
   priorFuture?: FloorplanCardConfig[];
+  /**
+   * The undo stack as it stood before that same push. Restored wholesale on
+   * cancel, because the push is `slice(-HISTORY_MAX)`: on a full stack it
+   * evicts the oldest entry as well as adding a new one, and dropping the new
+   * one by identity leaves the evicted one gone for good.
+   */
+  priorHistory?: FloorplanCardConfig[];
+  /**
+   * Set if anything emitted while this drag was live. A drag normally emits
+   * nothing until it is released, which is what lets cancel restore the
+   * pre-drag config locally; if something did emit, the host has moved on and
+   * has to be told to go back.
+   */
+  emitted?: boolean;
+}
+
+/**
+ * One drag move, already resolved to canvas coordinates.
+ *
+ * Resolved where the event arrives rather than where it is applied: a pointer
+ * event carries screen coordinates, and turning those into canvas coordinates
+ * needs the SVG's CTM, which is live — scrolling the canvas (a plain wheel
+ * does exactly that) or zooming changes it. Transforming a frame later would
+ * read the *new* CTM against the *old* pointer position and place the element
+ * off by the scroll delta.
+ */
+interface DragMove {
+  x: number;
+  y: number;
+  altKey: boolean;
 }
 
 type Marquee = Rect;
@@ -258,6 +525,8 @@ interface Clipboard {
   furniture: Furniture[];
   trackers: Tracker[];
   areas: Area[];
+  roofs?: Roof[];
+  panels?: FloorInfoPanel[];
 }
 
 /** Snap distance (virtual units) for openings onto walls. */
@@ -302,12 +571,42 @@ function isTypingPath(path: EventTarget[]): boolean {
   });
 }
 
+let editorDebugSeq = 0;
+/** Sample every Nth call for the noisy, per-frame area-edge drag labels. */
+const EDITOR_DEBUG_SAMPLE_EVERY = 8;
+const editorDebug = createDebugLogger("editor", {
+  enabled: false,
+  maxChars: 1600,
+  repeatSummaryEvery: 20,
+  labelAllow: [
+    "_applyDrag:area-edge-before",
+    "_applyDrag:area-edge-after",
+    "_applyDrag:area-edge-reject",
+    "_toggleRectAreaSide:",
+    "_clickRectAreaSide:input",
+    "polygon-state:transition",
+    "sideWallInfoFor:miss",
+  ],
+  omitKeys: ["prev", "next", "moving", "coupledAreas", "sideWallLookup", "area", "updated"],
+  arrayLengthKeys: ["points"],
+  shouldLog: (label) => {
+    if (label === "_applyDrag:area-edge-reject" || label === "polygon-state:transition") return true;
+    if (label === "_applyDrag:area-edge-before" || label === "_applyDrag:area-edge-after") {
+      editorDebugSeq += 1;
+      return editorDebugSeq % EDITOR_DEBUG_SAMPLE_EVERY === 0;
+    }
+    return true;
+  },
+});
+
 @customElement("easy-floorplan-card-editor")
 export class FloorplanCardEditor extends LitElement {
   private static _nextWallMaskId = 0;
   /** Unique mask id so multiple editor instances don't collide. */
   private readonly _wallMaskId = `fp-edit-wall-mask-${FloorplanCardEditor._nextWallMaskId++}`;
 
+  @property({ type: Boolean, attribute: false }) public localDevicesOnly = false;
+  @property({ attribute: false }) public inheritedItemIdsByFloor: ReadonlyMap<string, ReadonlySet<string>> = new Map();
   @property({ attribute: false }) public hass?: HomeAssistant;
   /** Entity ids this plan displays; used to skip irrelevant hass updates. */
   private _watchedEntities: Set<string> = new Set();
@@ -323,16 +622,43 @@ export class FloorplanCardEditor extends LitElement {
    * Closed by clicking back on `points[0]` once at least 3 points are placed.
    */
   @state() private _draftArea: { points: AreaPoint[] } | null = null;
-  /** Live cursor position while drawing an Area, for the rubber-band preview segment. */
+  /** Live cursor position while continuing a polygon draft. */
   @state() private _areaHover: AreaPoint | null = null;
+  /** Anchor point for the current Area-tool gesture. */
+  @state() private _areaDragStart: { x: number; y: number } | null = null;
+  private _areaDragCurrent: AreaPoint | null = null;
+  private _areaDragTimer: ReturnType<typeof setTimeout> | null = null;
+  /** True once the Area gesture has been held after movement for 200 ms. */
+  @state() private _areaDragMoved = false;
   /** When true, walls are drawn freely (no horizontal/vertical or corner gravity). */
   @state() private _freeWalls = false;
   /** Default length applied to a freshly placed door/window. User-editable from the context bar. */
   @state() private _defaultOpeningLength = 60;
+  /**
+   * Thickness the next wall is drawn at; `undefined` is the default
+   * WALL_THICKNESS. Follows the last thickness you set — here in the Wall
+   * tool's bar, or on a wall you edited — so a plan drawn at 6 stays at 6.
+   */
+  @state() private _defaultWallThickness: number | undefined = readWallThickness();
+  /**
+   * The same, for skylights, and separately — a roof light is not the size of
+   * a door. Two numbers because it has two sides, and both are set before
+   * placing for the same reason the opening length is: a rectangle you have to
+   * place and then resize twice is a rectangle you place in the wrong spot.
+   *
+   * The default is roughly a velux in a plan drawn at the usual scale, in the
+   * portrait proportions {@link SKYLIGHT_WIDTH_RATIO} describes.
+   */
+  @state() private _defaultSkylightLength = 70;
+  @state() private _defaultSkylightWidth = 44;
   @state() private _marquee: Marquee | null = null;
   @state() private _history: FloorplanCardConfig[] = [];
   @state() private _future: FloorplanCardConfig[] = [];
   @state() private _zoom = 1;
+  /** Area-edge modifier feedback for Ctrl/Cmd or Shift actions while hovered. */
+  @state() private _areaEdgeModifier: "join" | "split" | null = null;
+  /** Persistent generated wall segment selected from the room edge. */
+  private _selectedWallSegment: { areaId: string; side: RectAreaSide; edgeIndex: number; segmentIndex: number } | null = null;
   /** Floor gear popover (rename / delete floor) visibility. */
   @state() private _floorMenuOpen = false;
   /** "+ Add" popover (device / text / furniture glyphs) visibility. */
@@ -346,25 +672,58 @@ export class FloorplanCardEditor extends LitElement {
   /** Paste-a-symbol box in the Project panel, and its last validation error. */
   @state() private _symbolDraft = "";
   @state() private _symbolError = "";
-  /** Project section expanded? Collapsed by default — page settings are touched rarely. */
+  @state() private _paletteError = "";
+  /** The switcher's own drag (issue #281); see `_renderSwitcherHandle`. */
+  @state() private _switcherDrag?: {
+    pointerId: number;
+    /** The handle that took capture — the listeners' `currentTarget` is the root. */
+    handle: Element;
+    moved: boolean;
+    /** Where the pointer went down, so a click can be told from a drag. */
+    at: { x: number; y: number };
+    /** The config before the drag, so a cancel can put it back locally. */
+    before: FloorplanCardConfig;
+    /** The redo stack the first-movement history push cleared. */
+    priorFuture: FloorplanCardConfig[];
+    /**
+     * The whole undo stack as it stood before the first-movement push, so a
+     * cancel can restore it wholesale. Dropping the pushed entry by identity
+     * is not enough: that push is `slice(-HISTORY_MAX)`, so on a full stack it
+     * also evicts the oldest entry, which no amount of filtering brings back.
+     */
+    priorHistory?: FloorplanCardConfig[];
+  };
+  /** Inspector destination: selection by default, or project-wide settings. */
   @state() private _projectOpen = false;
+  @state() private _selectionPage = "properties";
+  @state() private _projectPage = "plan";
   /**
-   * Which config groups are expanded, by title (issue #205).
-   *
-   * Every group starts collapsed, so selecting a device shows its eight
-   * headings rather than two dozen controls, and the thing you came for is one
-   * click away instead of a scroll away.
-   *
-   * Keyed by title alone, deliberately: the titles are the panels' shared
-   * vocabulary — "Color" means the same thing on a room, a device and a
-   * shutter — so opening one and clicking through several elements keeps the
-   * section you are working in open, instead of re-collapsing on every
-   * selection. Not persisted: it is a view state, not config.
-   *
-   * Replaced rather than mutated on toggle — Lit compares by identity, and a
-   * mutated Set is the same object.
+   * Behavior's actions as YAML rather than dropdowns (issue #314). One switch
+   * for every element, as HA's own is per editor: whoever needs YAML for one
+   * badge's tap usually needs it for the next.
    */
-  @state() private _openGroups: ReadonlySet<string> = new Set();
+  @state() private _actionYaml = false;
+  /** Why the last code edit was not applied; cleared by the next good one. */
+  @state() private _actionYamlError = "";
+  /**
+   * `ha-yaml-editor` reads its value once, so the editor is re-keyed when the
+   * actions change from outside it (another element, undo) — but not when the
+   * change is its own echo, which would throw the cursor away mid-word.
+   */
+  private _actionYamlSeen = { key: "", json: "", gen: 0 };
+  /**
+   * Active conditions reference passed to `<ha-card-conditions-editor>`.
+   * HA's `<ha-card-conditions-editor>` re-initializes its child condition editors
+   * and collapses open `<ha-expansion-panel>` sections whenever its `.conditions`
+   * property is assigned a new array reference. We cache the exact array instance
+   * emitted by `value-changed` so that after `_updateFurniture` -> `config-changed` ->
+   * `setConfig` (which structuredClones), Lit's property dirty-check detects
+   * `oldVal === newVal` and avoids re-assigning `.conditions`.
+   */
+  private _activeConditionsRef?: { id: string; conditions: VisibilityCondition[] };
+  @state() private _mobileInspector = false;
+  @state() private _previewCollapsed = false;
+  @state() private _keyboardOpen = false;
   /**
    * Expanded (fullscreen) editing. HA renders the card config editor in a
    * narrow dialog (~480–560px), which is cramped for a visual canvas editor.
@@ -381,12 +740,61 @@ export class FloorplanCardEditor extends LitElement {
   /** Why the last Apply didn't go through, shown beside the button. */
   @state() private _applyError = "";
   private _applyResetTimer: ReturnType<typeof setTimeout> | null = null;
+  /**
+   * The card hasn't been saved yet (issue #429): Apply can only fail then, so
+   * it is disabled with the reason as its tooltip. Read from the dialog when
+   * the editor connects and on each config it is handed.
+   */
+  @state() private _cardIsNew = false;
+  /**
+   * The opening tool whose last click found no wall in reach (issue #428), so
+   * the context bar can say so. Cleared by the next placement or tool change.
+   */
+  @state() private _openingMiss: OpeningType | null = null;
 
   @query(".editor") private _editorEl?: HTMLElement;
   @query("svg") private _svg?: SVGSVGElement;
   @query(".canvas-wrap") private _canvasWrap?: HTMLElement;
+  private _canvasResize?: ResizeObserver;
+  /** Measures the stage for `overlayScale: plan`; see `_observeStage`. */
+  private _stageResize?: ResizeObserver;
+  private _observedStage?: Element;
+  @state() private _fitToViewport = true;
+  /** Last observed/editor-driven pan; viewport changes can clamp it without user input. */
+  private _canvasScroll?: { left: number; top: number; width: number; height: number };
+  private _numberDraft?: { form: HTMLElement; name: string; value: unknown };
 
   private _drag: Drag | null = null;
+  /**
+   * Drag moves are applied once per animation frame. A pointer reports faster
+   * than the browser renders, and applying every raw move only queues work the
+   * frame cannot finish, so the element falls further behind the longer the
+   * drag lasts.
+   */
+  private _dragMoves = new FrameCoalescer<DragMove>(rafScheduler, (move) => {
+    if (this._drag) this._applyDrag(move);
+  });
+  /**
+   * The switcher drag's moves, coalesced to one a frame (issue #281).
+   *
+   * Same reason as `_dragMoves` above: a pointer reports faster than the
+   * browser paints, and `_config` is reactive — applying every raw move
+   * re-renders the whole editor per event and leaves the handle further behind
+   * the cursor the longer the drag runs.
+   */
+  private _switcherMoves = new FrameCoalescer<{ x: number; y: number }>(rafScheduler, (at) => {
+    if (!this._switcherDrag) return;
+    // Only the anchor moves. Unlike every other drag this one cannot change
+    // which entities the card watches — `floorSwitcher` binds
+    // nothing — so there is no `collectWatchedEntities` here: rescanning the
+    // whole config per frame to arrive at the same set is work for nothing.
+    this._config = {
+      ...this._config,
+      floorSwitcher: { ...this._config.floorSwitcher, x: at.x, y: at.y },
+    };
+  });
+  /** A drag changed the config and the host has not been told yet. */
+  private _dragDirty = false;
   /**
    * Where the last plain selection click landed, for click-cycling through
    * overlapping elements (issue #52). Cleared whenever the pointer lands
@@ -399,6 +807,60 @@ export class FloorplanCardEditor extends LitElement {
    * shows. A dense plan is much easier to aim at without them.
    */
   @state() private _hideLabels = false;
+  /**
+   * Which plan-check finding the notice under the canvas is showing (issue
+   * #403). Editor view state only, clamped to however many there are now.
+   */
+  @state() private _wallCheckIndex = 0;
+  /**
+   * Trace templates, by floor id — a PDF or image of an existing plan under
+   * the canvas to draw over. Editor view state only, like `_hideLabels`:
+   * never written to the config, so the card never sees it and it is gone
+   * once the editor closes.
+   */
+  @state() private _traces: ReadonlyMap<string, TraceTemplate> = new Map();
+  /** A canvas gesture that belongs to the template rather than the plan. */
+  @state() private _traceMode: "move" | "calibrate" | null = null;
+  /** Calibration so far: the points picked, and the length typed for them. */
+  @state() private _traceCalib: { a?: TracePoint; b?: TracePoint; distance: number } = {
+    // A door: the editor's default opening, so the likeliest thing to click.
+    distance: 60,
+  };
+  /**
+   * Reference floor per floor id: another floor's walls shown faintly under
+   * this one (and snapped to), so an upper storey can be traced over the one
+   * below. Editor view state, never saved — like the trace template.
+   */
+  @state() private _refFloors: ReadonlyMap<string, { floorId: string; opacity: number }> =
+    new Map();
+  private _traceLoads = new Map<string, symbol>();
+  @state() private _traceBusy = false;
+  @state() private _traceError = "";
+  /** Loaded multi-story RoomPlan scan awaiting story selection (editor-only). */
+  @state() private _scanFile: { name: string; parsed: ParsedRoomPlan; story: number | "all" } | null =
+    null;
+  @state() private _scanReplace = false;
+  @state() private _scanStatus = "";
+  @state() private _scanError = "";
+  /** Move mode's drag: where it started and where the template was then. */
+  private _traceDrag: { pointerId: number; start: TracePoint; x0: number; y0: number } | null =
+    null;
+  /**
+   * `labelPosition: auto` on the canvas: the side each auto label was given
+   * here. The editor runs the card's own chooser over its own canvas
+   * (label-placement.ts) rather than asking the card, so it is an
+   * approximation of the card's choice, not a copy of it: the canvas draws no
+   * room names, it is never rotated or projected, label-only devices keep a
+   * ghost badge, and a device with no card label is measured by its dim
+   * stand-in. On a plain 2D plan it lands on the same side.
+   */
+  private _autoSides = new Map<string, LabelSide>();
+  /** Badge pictures that failed to load, by URL — the card's rule (issue #420). */
+  private _failedPictures = new Set<string>();
+  private _autoLabelSig: string[] = [];
+  private _autoLayoutKey?: string;
+  private _autoLayoutConfig?: unknown;
+  private _autoLayoutSerial = 0;
   /**
    * Layers panel (Marco's fork, 2026-08-26): per-kind show/hide and lock,
    * addressing the same "dense plan is hard to aim at" problem as
@@ -422,6 +884,9 @@ export class FloorplanCardEditor extends LitElement {
   private _marqueeAdd = false;
   private _clipboard: Clipboard | null = null;
   private _onKeyDown = (ev: KeyboardEvent) => this._handleKeyDown(ev);
+  private _onKeyUp = (ev: KeyboardEvent) => {
+    this._areaEdgeModifier = ev.shiftKey ? "join" : ev.ctrlKey || ev.metaKey ? "split" : null;
+  };
   private _onHostKeyDown = (ev: KeyboardEvent) => {
     // Bubble-phase backstop for Escape typed in a form field while fullscreen.
     // The capture listener above lets those through so an open picker/select
@@ -435,39 +900,136 @@ export class FloorplanCardEditor extends LitElement {
     if (!isTypingPath(ev.composedPath())) return;
     ev.preventDefault();
     ev.stopPropagation();
-    this._canvasWrap?.focus();
+    this._canvasWrap?.focus({ preventScroll: true });
   };
   private _onFocusIn = (ev: FocusEvent) => {
     // While the fullscreen popover is up, anything that pulls focus outside the
     // editor (Tab past the last control, a dialog opening above) lands on UI
     // hidden behind the top layer. Collapse instead of leaving the user blind.
     if (this._fullscreen && !ev.composedPath().includes(this)) this._fullscreen = false;
+    this._syncVisualViewport();
+  };
+
+  /** Keep the expanded editor above a phone keyboard, including HA's shadow inputs. */
+  private _syncVisualViewport = (): void => {
+    const viewport = window.visualViewport;
+    // Page zoom must retain its normal panning behavior.
+    const height = viewport?.scale === 1 ? viewport.height : window.innerHeight;
+    const top = viewport?.scale === 1 ? viewport.offsetTop : 0;
+    this.style.setProperty("--editor-viewport-height", `${height}px`);
+    this.style.setProperty("--editor-viewport-top", `${top}px`);
+    let active = this.shadowRoot?.activeElement ?? null;
+    const path: EventTarget[] = [];
+    while (active) {
+      path.push(active);
+      active = active.shadowRoot?.activeElement ?? null;
+    }
+    this._keyboardOpen = window.innerHeight - height > 120 && isTypingPath(path);
   };
 
   public connectedCallback(): void {
     super.connectedCallback();
+    this._cardIsNew = isNewCard(this);
+    if (this._canvasWrap) this._canvasResize?.observe(this._canvasWrap);
     // Capture phase so HA's dialog can't swallow the arrow keys before we see them.
     window.addEventListener("keydown", this._onKeyDown, true);
+    window.addEventListener("keyup", this._onKeyUp, true);
     // Bubble phase on the host: fires only after the editor's own form
     // overlays had their chance to absorb the key (see _onHostKeyDown).
     this.addEventListener("keydown", this._onHostKeyDown);
     window.addEventListener("focusin", this._onFocusIn);
+    window.visualViewport?.addEventListener("resize", this._syncVisualViewport);
+    window.visualViewport?.addEventListener("scroll", this._syncVisualViewport);
+    window.addEventListener("resize", this._syncVisualViewport);
+    this._syncVisualViewport();
+    // The floor-switcher drag owns its pointer here rather than on the handle
+    // (issue #281). Capture is best-effort — `_capturePointer` swallows the
+    // failure — and without it every event lands on whatever the cursor is
+    // over: the SVG, an item badge, a text label, each with handlers of its
+    // own that know nothing about this drag and clear `_gesturePointer` on
+    // release, stranding the handle. Patching the targets one at a time
+    // misses the next one. The shadow root is an ancestor of all of them, and
+    // in the capture phase it sees each event before any target does, so the
+    // drag is finished the same way whichever element the pointer is over.
+    const root = this.renderRoot as EventTarget;
+    root.addEventListener("pointermove", this._onSwitcherMove as EventListener, true);
+    root.addEventListener("pointerup", this._onSwitcherUp as EventListener, true);
+    root.addEventListener("pointercancel", this._onSwitcherCancel as EventListener, true);
   }
 
   public disconnectedCallback(): void {
+    this._numberDraft = undefined;
+    this._activeConditionsRef = undefined;
+    this._canvasResize?.disconnect();
+    this._stageResize?.disconnect();
+    this._observedStage = undefined;
     window.removeEventListener("keydown", this._onKeyDown, true);
+    window.removeEventListener("keyup", this._onKeyUp, true);
     this.removeEventListener("keydown", this._onHostKeyDown);
     window.removeEventListener("focusin", this._onFocusIn);
+    window.visualViewport?.removeEventListener("resize", this._syncVisualViewport);
+    window.visualViewport?.removeEventListener("scroll", this._syncVisualViewport);
+    window.removeEventListener("resize", this._syncVisualViewport);
+    const root = this.renderRoot as EventTarget;
+    root.removeEventListener("pointermove", this._onSwitcherMove as EventListener, true);
+    root.removeEventListener("pointerup", this._onSwitcherUp as EventListener, true);
+    root.removeEventListener("pointercancel", this._onSwitcherCancel as EventListener, true);
     if (this._applyResetTimer !== null) clearTimeout(this._applyResetTimer);
+    // The area-drag timer is outside the main drag loop and can outlive the
+    // element if the editor is torn down mid-hold. Clear it here so a
+    // detached editor cannot keep mutating stale draft state after reconnect.
+    this._clearAreaDragTimer();
+    this._areaDragStart = null;
+    this._areaDragCurrent = null;
+    this._areaDragMoved = false;
+    // HA's dialog reparents the editor, so this can land mid-drag. Removal
+    // takes the pointer capture with it, so the gesture is over either way:
+    // hand the host what the drag accumulated (_config is otherwise its only
+    // copy of the edit, and a save sees only what config-changed delivered),
+    // then end the gesture. Dropping the queued move rather than settling it
+    // commits the position the canvas last actually drew — settling would be
+    // safe too, now that a queued move carries no DOM dependency, but it would
+    // commit a position that was never rendered. Clearing _gesturePointer is
+    // not optional: it gates every new gesture, and the pointer it belongs to
+    // can no longer report.
+    this._dragMoves.cancel();
+    this._flushDrag();
+    this._drag = null;
+    this._traceDrag = null;
+    // Same reasoning for the switcher (issue #281): removal takes the capture
+    // with it, so the gesture is over either way. `_config` is the host's only
+    // copy of where it was dropped, so hand that over rather than rolling back
+    // — a reparent mid-drag should not silently undo the move.
+    // Settled, not dropped — the opposite of the element drag above, for a
+    // reason specific to this one. `moved` is set the instant the pointer
+    // passes the slop, before any frame has run, so a drag torn down between
+    // those two moments would otherwise emit the *pre-drag* config as if it
+    // were the result: a config-changed that says nothing changed. The queued
+    // value is a plain point with no DOM dependency, so settling it is safe
+    // and means `moved` always corresponds to a real position.
+    this._switcherMoves.settle();
+    if (this._switcherDrag?.moved) this._emit(this._config);
+    this._switcherDrag = undefined;
+    this._gesturePointer = null;
     this._resetPinch();
     super.disconnectedCallback();
   }
 
   public setConfig(config: FloorplanCardConfig): void {
+    validateYCoordinates(config);
+    if (this.isConnected) this._cardIsNew = isNewCard(this);
     const base = { ...emptyConfig(config.type || "custom:easy-floorplan-card"), ...config };
     // Normalize to the floors model (migrating legacy single-floor configs) and
     // clear the legacy flat arrays so `floors` is the single source of truth.
-    const floors = getFloors(base).map((f) => structuredClone(f));
+    const floors = getFloors(base).map((f) => {
+      const floor = structuredClone(f);
+      // Only migrate the device's plan-room reference, never HA action targets.
+      floor.items = floor.items.map(({ area, planArea, ...item }) => {
+        const room = planArea ?? area;
+        return room == null ? item : { ...item, planArea: room };
+      });
+      return floor;
+    });
     this._config = {
       ...base,
       floors,
@@ -478,6 +1040,7 @@ export class FloorplanCardEditor extends LitElement {
       furniture: [],
       trackers: [],
     };
+    this._logPolygonStateIfChanged("setConfig", this._config);
     if (!this._activeFloorId || !floors.some((f) => f.id === this._activeFloorId)) {
       this._activeFloorId =
         base.defaultFloor && floors.some((f) => f.id === base.defaultFloor)
@@ -487,10 +1050,17 @@ export class FloorplanCardEditor extends LitElement {
     // A setConfig that isn't the echo of our own emission is an external change
     // (YAML-tab edit, a different card loaded into the dialog): stale undo/redo
     // snapshots would silently revert it, so drop them.
+    //
+    // The identity check is the fast path and not the guarantee: HA hands our
+    // own object straight back, but anything patching the editor between the
+    // two can replace it with a copy. card-mod deep-clones every config on its
+    // way in, so with it installed this comparison is always the deep one --
+    // which is why `_lastEmitted` has to be a snapshot nobody else holds.
     if (this._lastEmitted && config !== this._lastEmitted && !configsEqual(config, this._lastEmitted)) {
       this._history = [];
       this._future = [];
       this._liveEditKey = null;
+      this._activeConditionsRef = undefined;
     }
     this._watchedEntities = collectWatchedEntities(this._config);
   }
@@ -508,10 +1078,68 @@ export class FloorplanCardEditor extends LitElement {
     // The HA-floor link select reads the floor registry.
     const floorsOf = (h: HomeAssistant) => (h as { floors?: unknown }).floors;
     if (floorsOf(prev) !== floorsOf(this.hass)) return true;
+    // The canvas image follows light/dark mode (issue #366).
+    if (hassDarkMode(prev) !== hassDarkMode(this.hass)) return true;
     return hassRenderInputsChanged(prev, this.hass, this._watchedEntities);
   }
 
   // ---- active floor access -----------------------------------------------
+
+  /**
+   * Place the canvas's `labelPosition: auto` labels, as the card does (see its
+   * `_syncAutoLabels`): only when the config, floor, zoom or a label's length
+   * changed, reads first and one more render if a side moved.
+   */
+  private _syncAutoLabels(): void {
+    if (this._hideLabels || !this._autoLabelSig.length || !this._config) return;
+    if (this._config !== this._autoLayoutConfig) {
+      this._autoLayoutConfig = this._config;
+      this._autoLayoutSerial++;
+    }
+    const key = `${this._autoLayoutSerial}|${this._activeFloorId}|${this._zoom}|${this._autoLabelSig.join(",")}`;
+    if (key === this._autoLayoutKey) return;
+    const stage = this.renderRoot.querySelector<HTMLElement>(".stage");
+    const overlay = stage?.querySelector<HTMLElement>(":scope > .items");
+    if (!stage || !overlay) return;
+    const r = overlay.getBoundingClientRect();
+    if (!(r.width > 0 && r.height > 0)) return;
+    this._autoLayoutKey = key;
+    const c = this._config;
+    const floor = this._floor();
+    const sx = r.width / cssNumber(c.width, DEFAULT_WIDTH);
+    const sy = r.height / cssNumber(c.height, DEFAULT_HEIGHT);
+    const generated = floor.areas.flatMap((a) => rectAreaSideWalls(a.id, a.points, a.sideWalls ?? {}));
+    const walls = [...floor.walls, ...generated].map((w) => ({
+      x1: r.left + w.x1 * sx,
+      y1: r.top + w.y1 * sy,
+      x2: r.left + w.x2 * sx,
+      y2: r.top + w.y2 * sy,
+      half: (wallThickness(w.thickness) * sx) / 2,
+    }));
+    const sides = measureLabelScene({
+      items: [...overlay.querySelectorAll<HTMLElement>(":scope > .edit-item")],
+      autoKey: (el) => el.dataset.labelAuto,
+      solid: (el) => el.querySelector(":scope > .badge, :scope > .stack .badge"),
+      label: (el) => el.querySelector<HTMLElement>(":scope > .ilabel"),
+      current: this._autoSides,
+      marks: [...overlay.querySelectorAll(":scope > .shutter-mark")],
+      names: [...overlay.querySelectorAll(":scope > .edit-text")],
+      openings: [...stage.querySelectorAll("svg .fp-opening:not(.fp-opening-skylight)")],
+      walls,
+      bounds: rectToBox(stage.getBoundingClientRect()),
+      scalePlan: stage.classList.contains("scale-plan"),
+    });
+    // Forget the sides of labels no longer on the canvas.
+    for (const k of [...this._autoSides.keys()]) if (!sides.has(k)) this._autoSides.delete(k);
+    let changed = false;
+    for (const [k, side] of sides) {
+      if (this._autoSides.get(k) !== side) {
+        this._autoSides.set(k, side);
+        changed = true;
+      }
+    }
+    if (changed) this.requestUpdate();
+  }
 
   private _floor(): Floor {
     const floors = this._config.floors ?? [];
@@ -534,7 +1162,27 @@ export class FloorplanCardEditor extends LitElement {
 
   /** Live change to the active floor's elements (no history snapshot — for dragging). */
   private _emitFloor(partial: Partial<Floor>): void {
-    this._emit({ ...this._config, floors: this._patchFloors(partial) });
+    const config = { ...this._config, floors: this._patchFloors(partial) };
+    // A drag owns the config until pointerup. Emitting per move asks HA to
+    // re-render whatever card is being edited — for a stack, every child of it
+    // — and to echo the config back through setConfig, which stalls the gesture
+    // far longer than a frame. The canvas still follows the pointer: _config is
+    // @state, so assigning it repaints the editor without involving the host.
+    if (this._drag) {
+      this._logPolygonStateIfChanged("_emitFloor:drag", config);
+      this._config = config;
+      this._watchedEntities = collectWatchedEntities(config);
+      this._dragDirty = true;
+      return;
+    }
+    this._emit(config);
+  }
+
+  /** Hand the host what a drag accumulated — once, on release. */
+  private _flushDrag(): void {
+    if (!this._dragDirty) return;
+    this._dragDirty = false;
+    this._emit(this._config);
   }
 
   private _patchFloors(partial: Partial<Floor>): Floor[] {
@@ -548,10 +1196,28 @@ export class FloorplanCardEditor extends LitElement {
 
   protected firstUpdated(): void {
     void this._ensureHaComponents();
+    if (this._canvasWrap && typeof ResizeObserver !== "undefined") {
+      this._canvasResize = new ResizeObserver(() => {
+        // The phone inspector is a close-up of the object being edited.
+        // Preserve its drawing scale and pan to it; fitting the whole floor
+        // into this shallow preview makes the edited object a tiny thumbnail.
+        const side = this.renderRoot.querySelector<HTMLElement>(".side");
+        const selectionPreview = this._mobileInspector && !this._projectOpen && this._primary()
+          && side && this._canvasWrap && side.getBoundingClientRect().top >= this._canvasWrap.getBoundingClientRect().bottom;
+        if (this._fitToViewport && this._gesturePointer === null && !selectionPreview) this._fitView();
+        // The canvas changed size: auto labels measure again.
+        this._autoLayoutKey = undefined;
+        void this.updateComplete.then(() => this._syncAutoLabels());
+        void this.updateComplete.then(() => this._keepSelectionInPreview());
+      });
+      this._canvasResize.observe(this._canvasWrap);
+    }
     // Upgrade the plain-input fallbacks in place whenever a component gets
     // defined later (by us or by another editor the user opened).
     for (const tag of [
       "ha-form",
+      "ha-selector",
+      "ha-card-conditions-editor",
       "ha-entity-picker",
       "ha-entity-attribute-picker",
       "ha-icon-picker",
@@ -644,6 +1310,28 @@ export class FloorplanCardEditor extends LitElement {
     if (this._pinchPts.size < 2) this._pinch = null;
   };
 
+  protected willUpdate(changed: PropertyValues): void {
+    if (changed.has("_tool") && this._openingMiss !== this._tool) this._openingMiss = null;
+    const previousConfig = changed.get("_config") as FloorplanCardConfig | undefined;
+    if (previousConfig && this._fitToViewport &&
+        (previousConfig.width !== this._config.width || previousConfig.height !== this._config.height)) {
+      // The wrap is independent of the plan dimensions. Measure it now so
+      // the new dimensions and fitted scale reach the canvas in one render.
+      this._fitView();
+    }
+    // A fresh canvas selection should immediately show what can be edited.
+    if (changed.has("_selection")) {
+      const previous = (changed.get("_selection") as Sel[] | undefined) ?? [];
+      const identity = (selection: Sel[]) => selection.map((s) => `${s.kind}:${s.id}`).join(",");
+      if (identity(previous) !== identity(this._selection)) {
+        this._numberDraft = undefined;
+        this._selectionPage = "properties";
+        if (this._selection.length) this._projectOpen = false;
+        else if (previous.length && !this._projectOpen) this._mobileInspector = false;
+      }
+    }
+  }
+
   /**
    * Promote the expanded editor into the top layer. `position: fixed` alone is
    * not enough: HA's edit dialog puts a `transform` on its surface to offset
@@ -653,7 +1341,36 @@ export class FloorplanCardEditor extends LitElement {
    * hides the popover on its own. Browsers without the API keep the fixed
    * fallback, which is already correct on the mobile dialog (transform: none).
    */
+  /**
+   * `overlayScale: plan` needs the stage's width on screen. The card reads it
+   * with a container query; the editor measures it instead and hands it to the
+   * overlay as `--fp-sw`. A container here went blank in the expanded editor
+   * (issue #401): with the editor in the top layer, a document rule such as
+   * `[role=dialog] div[style*="height:"] > div` (LanguageTool and Kaspersky
+   * inject rules like it) left everything inside the container without layout
+   * boxes. Moving the container only moved the blank.
+   */
+  private _observeStage(): void {
+    const stage = this.renderRoot.querySelector(".stage");
+    if (stage === this._observedStage || typeof ResizeObserver === "undefined") return;
+    const setWidth = (el: Element, width: number) =>
+      el.querySelector<HTMLElement>(":scope > .items")?.style.setProperty("--fp-sw", `${width}px`);
+    this._stageResize ??= new ResizeObserver((entries) => {
+      const entry = entries[entries.length - 1];
+      setWidth(entry.target, entry.contentRect.width);
+    });
+    if (this._observedStage) this._stageResize.unobserve(this._observedStage);
+    this._observedStage = stage ?? undefined;
+    if (!stage) return;
+    // The observer reports after this render's layout; measure once now so the
+    // first frame already has the unit rather than the 1px fallback.
+    setWidth(stage, stage.getBoundingClientRect().width);
+    this._stageResize.observe(stage);
+  }
+
   protected updated(): void {
+    this._syncAutoLabels();
+    this._observeStage();
     // Re-asserted on every render while fullscreen (not just the transition):
     // idempotent via :popover-open, and it self-heals if the browser
     // force-hid the popover, e.g. across a disconnect/reconnect.
@@ -677,7 +1394,7 @@ export class FloorplanCardEditor extends LitElement {
    * lazy-loads its own picker after that.
    */
   private async _ensureHaComponents(): Promise<void> {
-    if (customElements.get("ha-form") && customElements.get("ha-entity-picker")) return;
+    if (customElements.get("ha-form") && customElements.get("ha-entity-picker") && customElements.get("ha-selector")) return;
     const helpers = await (window as unknown as { loadCardHelpers?: () => Promise<any> })
       .loadCardHelpers?.();
     if (!helpers) return;
@@ -691,6 +1408,7 @@ export class FloorplanCardEditor extends LitElement {
     }
     this.requestUpdate();
   }
+
 
   private get grid(): number {
     return this._config.grid ?? DEFAULT_GRID;
@@ -745,9 +1463,9 @@ export class FloorplanCardEditor extends LitElement {
 
   /**
    * A spawn point near `(x, y)` that doesn't land exactly on an existing
-   * point (Marco's fork). `+ Add` always centers a new item/furniture/text
+   * point (fork). `+ Add` always centers a new item/furniture/text/panel
    * piece on the canvas — fine for the first one, but a device meant to be
-   * repositioned live rather than dragged into place (`roomEntity`) is
+   * repositioned live rather than dragged into place (`follow`) is
    * often added several times in a row with nobody moving the previous one,
    * and every one landed on the exact same pixel: unselectable individually,
    * indistinguishable from one another. Steps diagonally by the resolved
@@ -776,9 +1494,38 @@ export class FloorplanCardEditor extends LitElement {
     return snap ? { x: this._snap(pt.x), y: this._snap(pt.y) } : { x: pt.x, y: pt.y };
   }
 
+  /**
+   * The reference floor's walls, while one is shown under this floor — ids
+   * prefixed so they can never collide with this floor's own (a floor added
+   * by copying keeps its walls' ids).
+   */
+  private _refWalls(): Wall[] {
+    const ref = this._refFloor();
+    return ref ? ref.walls.map((w) => ({ ...w, id: `ref:${w.id}` })) : [];
+  }
+
+  /**
+   * Walls a new point may snap to: this floor's, plus the reference floor's
+   * while it is shown — tracing the floor below onto this one means landing
+   * exactly on its corners, not a few units off them.
+   */
+  private _snapWalls(): Wall[] {
+    const own = this._floor().walls;
+    const ref = this._refWalls();
+    return ref.length ? [...own, ...ref] : own;
+  }
+
+  /** Remember the thickness new walls are drawn at (clamped like the wall form). */
+  private _setDefaultWallThickness(v: number): void {
+    if (!Number.isFinite(v)) return;
+    const t = Math.min(MAX_SKIN_WALL_WIDTH, Math.max(2, Math.round(v)));
+    this._defaultWallThickness = t === WALL_THICKNESS ? undefined : t;
+    writeWallThickness(this._defaultWallThickness);
+  }
+
   /** Nearest existing wall endpoint within ENDPOINT_SNAP, or null. */
   private _nearestCorner(rawX: number, rawY: number): { x: number; y: number } | null {
-    return nearestCorner(this._floor().walls, rawX, rawY, ENDPOINT_SNAP);
+    return nearestCorner(this._snapWalls(), rawX, rawY, ENDPOINT_SNAP);
   }
 
   /** Snap a raw point to a nearby existing wall endpoint, else to the snap step. */
@@ -798,7 +1545,13 @@ export class FloorplanCardEditor extends LitElement {
     exclude?: { areaId: string; vertexIndex: number }
   ): AreaPoint {
     return (
-      nearestAreaSnapPoint(this._floor(), rawX, rawY, ENDPOINT_SNAP, exclude) ?? {
+      nearestAreaSnapPoint(
+        { walls: this._snapWalls(), areas: this._floor().areas },
+        rawX,
+        rawY,
+        ENDPOINT_SNAP,
+        exclude
+      ) ?? {
         x: this._snap(rawX),
         y: this._snap(rawY),
       }
@@ -817,7 +1570,7 @@ export class FloorplanCardEditor extends LitElement {
   ): { x: number; y: number } {
     let best: { x: number; y: number } | null = null;
     let bestDist = ENDPOINT_SNAP;
-    for (const w of this._floor().walls) {
+    for (const w of this._snapWalls()) {
       for (const end of [1, 2] as const) {
         if (moving.has(`${w.id}:${end}`)) continue;
         const x = end === 1 ? w.x1 : w.x2;
@@ -840,7 +1593,7 @@ export class FloorplanCardEditor extends LitElement {
     rawY: number
   ): { x: number; y: number } {
     return snapWallEnd(
-      this._floor().walls,
+      this._snapWalls(),
       x1,
       y1,
       rawX,
@@ -856,8 +1609,39 @@ export class FloorplanCardEditor extends LitElement {
 
   /** The config most recently dispatched, to recognize HA's setConfig echo. */
   private _lastEmitted?: FloorplanCardConfig;
+  private _lastPolygonStateSignature?: string;
+  private _lastPolygonStateSnapshot?: unknown;
+
+  private _polygonStateSnapshot(config: FloorplanCardConfig): unknown {
+    return {
+      floors: (config.floors ?? []).map((floor) => ({
+        id: floor.id,
+        areas: (floor.areas ?? []).map((area) => ({
+          id: area.id,
+          points: area.points,
+          sideWalls: area.sideWalls,
+          locked: area.locked,
+        })),
+      })),
+    };
+  }
+
+  private _logPolygonStateIfChanged(reason: string, config: FloorplanCardConfig): void {
+    const nextSnapshot = this._polygonStateSnapshot(config);
+    const signature = JSON.stringify(nextSnapshot);
+    if (signature === this._lastPolygonStateSignature) return;
+    editorDebug("polygon-state:transition", {
+      reason,
+      previous: this._lastPolygonStateSnapshot,
+      next: nextSnapshot,
+    });
+    this._lastPolygonStateSignature = signature;
+    this._lastPolygonStateSnapshot = nextSnapshot;
+  }
 
   private _emit(config: FloorplanCardConfig): void {
+    if (this._drag) this._drag.emitted = true;
+    this._logPolygonStateIfChanged("_emit", config);
     this._config = config;
     // Recompute here, not just in setConfig: real HA deep-equal-skips the
     // setConfig echo of our own emission, so entities bound during the
@@ -869,7 +1653,15 @@ export class FloorplanCardEditor extends LitElement {
     for (const key of ["walls", "openings", "items", "texts", "furniture", "trackers", "areas"] as const) {
       if (!out[key]?.length) delete out[key];
     }
-    this._lastEmitted = out;
+    // A snapshot, not the object being handed out. `out` travels on the event
+    // and whoever catches it may write to it before HA hands it back: card-mod
+    // patches the editor's config-changed handler and puts the user's
+    // `card_mod` block *back onto this very object* on its way past. Keeping a
+    // reference here meant comparing the next setConfig against a config we
+    // never emitted -- it had grown a key -- so the echo never matched, every
+    // edit looked like an external YAML change, and the undo stack was cleared
+    // on every keystroke (issue #257).
+    this._lastEmitted = structuredClone(out);
     this.dispatchEvent(
       new CustomEvent("config-changed", { detail: { config: out }, bubbles: true, composed: true })
     );
@@ -896,8 +1688,7 @@ export class FloorplanCardEditor extends LitElement {
     this._future = [structuredClone(this._config), ...this._future];
     const prev = this._history[this._history.length - 1];
     this._history = this._history.slice(0, -1);
-    this._selection = [];
-    this._emit(prev);
+    this._restoreHistory(prev);
   }
 
   private _redo(): void {
@@ -906,8 +1697,15 @@ export class FloorplanCardEditor extends LitElement {
     this._history = [...this._history, structuredClone(this._config)];
     const next = this._future[0];
     this._future = this._future.slice(1);
-    this._selection = [];
-    this._emit(next);
+    this._restoreHistory(next);
+  }
+
+  /** Keep property edits in context, but never retain an object removed by undo. */
+  private _restoreHistory(config: FloorplanCardConfig): void {
+    this._activeConditionsRef = undefined;
+    const floor = config.floors?.find((f) => f.id === this._activeFloorId);
+    this._selection = floor ? this._selection.filter((s) => findElement(floor, s)) : [];
+    this._emit(config);
   }
 
   // ---- selection ----------------------------------------------------------
@@ -917,22 +1715,34 @@ export class FloorplanCardEditor extends LitElement {
     return this._selection[this._selection.length - 1] ?? null;
   }
 
+  private _clearSelectedWallSegment(): void {
+    this._selectedWallSegment = null;
+  }
+
   private _selectOne(sel: Sel): void {
+    if (this._selection.length !== 1 || this._selection[0].kind !== sel.kind || this._selection[0].id !== sel.id) {
+      this._activeConditionsRef = undefined;
+    }
     this._selection = [sel];
+    this._clearSelectedWallSegment();
     // Selection changes end any live-edit burst: re-selecting the same
     // element later must start a new undo step, not extend the old one.
     this._liveEditKey = null;
   }
 
   private _toggleSel(sel: Sel): void {
+    this._activeConditionsRef = undefined;
     this._selection = this._isSel(sel.kind, sel.id)
       ? this._selection.filter((s) => !(s.kind === sel.kind && s.id === sel.id))
       : [...this._selection, sel];
+    this._clearSelectedWallSegment();
     this._liveEditKey = null;
   }
 
   private _clearSel(): void {
+    this._activeConditionsRef = undefined;
     this._selection = [];
+    this._clearSelectedWallSegment();
     this._liveEditKey = null;
   }
 
@@ -958,6 +1768,7 @@ export class FloorplanCardEditor extends LitElement {
   // ---- keyboard nudging ---------------------------------------------------
 
   private _handleKeyDown(ev: KeyboardEvent): void {
+    this._areaEdgeModifier = ev.shiftKey ? "join" : ev.ctrlKey || ev.metaKey ? "split" : null;
     // The listener is on `window` (capture phase) so HA's dialog can't swallow
     // arrow keys before we see them — the canvas itself isn't focusable. But
     // that also means a hidden/background editor instance would otherwise react,
@@ -992,6 +1803,9 @@ export class FloorplanCardEditor extends LitElement {
     // contained by the bubble-phase host listener (_onHostKeyDown) before
     // they can reach — and close — HA's dialog.
     if (isTypingPath(path)) return;
+    // Arrow/Home/End belong to the inspector tabs, not canvas nudging.
+    if (path.some((el) => el instanceof Element && el.getAttribute("role") === "tab") &&
+        ["ArrowLeft", "ArrowRight", "Home", "End"].includes(ev.key)) return;
 
     const mod = ev.ctrlKey || ev.metaKey;
     const key = ev.key.toLowerCase();
@@ -1003,7 +1817,11 @@ export class FloorplanCardEditor extends LitElement {
       this._draft ||
       this._draftTracker ||
       this._draftArea ||
-      this._marquee
+      this._marquee ||
+      // The switcher's drag is a gesture like any other (issue #281): an undo
+      // or a nudge landing mid-drag would interleave with its history snapshot
+      // and its eventual emit.
+      this._switcherDrag
     );
     // Backspace pops the last placed vertex instead of deleting a selected
     // element while an Area draft is in progress (checked ahead of the
@@ -1063,10 +1881,27 @@ export class FloorplanCardEditor extends LitElement {
         this._layersOpen = false;
         return;
       }
-      if (this._draft || this._draftTracker || this._draftArea || this._marquee || this._drag) {
+      if (this._traceMode) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        this._endTraceMode();
+        return;
+      }
+      if (
+        this._draft ||
+        this._draftTracker ||
+        this._draftArea ||
+        this._marquee ||
+        this._drag ||
+        this._switcherDrag
+      ) {
         ev.preventDefault();
         ev.stopPropagation();
         this._cancelGesture();
+      } else if (this._tool !== "select") {
+        ev.preventDefault();
+        ev.stopPropagation();
+        this._chooseTool("select");
       } else if (this._selection.length) {
         ev.preventDefault();
         ev.stopPropagation();
@@ -1080,7 +1915,8 @@ export class FloorplanCardEditor extends LitElement {
       }
       return;
     }
-    if ((ev.key === "Delete" || ev.key === "Backspace") && this._selection.length) {
+    const hasSelectionTarget = this._selection.length > 0 || !!this._selectedWallSegment;
+    if ((ev.key === "Delete" || ev.key === "Backspace") && hasSelectionTarget) {
       ev.preventDefault();
       this._deleteSelected();
       return;
@@ -1106,13 +1942,29 @@ export class FloorplanCardEditor extends LitElement {
   private _nudge(dx: number, dy: number): void {
     if (!this._selection.length) return;
     const f = this._floor();
-    const wIds = this._idsOfKind("wall");
-    const oIds = this._idsOfKind("opening");
-    const iIds = this._idsOfKind("item");
-    const tIds = this._idsOfKind("text");
-    const fIds = this._idsOfKind("furniture");
-    const trIds = this._idsOfKind("tracker");
-    const aIds = this._idsOfKind("area");
+    // Every selected element is pinned, so there is nothing to move. Return
+    // before committing: `_commitFloor` pushes a history entry unconditionally
+    // and `.map()` below hands it freshly allocated arrays, so an arrow key on
+    // a locked selection would otherwise spend an undo step on nothing — and
+    // wipe the redo stack while doing it (issue #191).
+    if (!movableSelection(f, this._selection).length) return;
+    // Pinned elements sit out the nudge as they sit out a drag (issue #191).
+    // Filtered per kind rather than from the selection, because _idsOfKind
+    // also feeds copy and delete, which a lock deliberately does not block.
+    const movable = (kind: SelKind) => {
+      const ids = this._idsOfKind(kind);
+      for (const id of ids) if (isLocked(f, { kind, id })) ids.delete(id);
+      return ids;
+    };
+    const wIds = movable("wall");
+    const oIds = movable("opening");
+    const iIds = movable("item");
+    const tIds = movable("text");
+    const fIds = movable("furniture");
+    const trIds = movable("tracker");
+    const aIds = movable("area");
+    const rIds = movable("roof");
+    const pIds = movable("panel");
     this._commitFloor({
       walls: f.walls.map((w) =>
         wIds.has(w.id) ? { ...w, x1: w.x1 + dx, y1: w.y1 + dy, x2: w.x2 + dx, y2: w.y2 + dy } : w
@@ -1129,6 +1981,10 @@ export class FloorplanCardEditor extends LitElement {
       areas: (f.areas ?? []).map((a) =>
         aIds.has(a.id) ? { ...a, points: a.points.map((p) => ({ x: p.x + dx, y: p.y + dy })) } : a
       ),
+      roofs: (f.roofs ?? []).map((r) =>
+        rIds.has(r.id) ? { ...r, points: r.points.map((p) => ({ x: p.x + dx, y: p.y + dy })) } : r
+      ),
+      panels: floorPanels(f).map((p) => (pIds.has(p.id) ? { ...p, x: p.x + dx, y: p.y + dy } : p)),
     });
   }
 
@@ -1163,7 +2019,7 @@ export class FloorplanCardEditor extends LitElement {
     if (ev.button !== 0) return;
     // One gesture at a time: a second touch must not hijack the state machine.
     if (this._gesturePointer !== null) return;
-    this._canvasWrap?.focus();
+    this._canvasWrap?.focus({ preventScroll: true });
     const raw = this._toVirtual(ev, false);
 
     if (this._tool === "wall") {
@@ -1175,7 +2031,12 @@ export class FloorplanCardEditor extends LitElement {
       this._capturePointer(ev);
       return;
     }
-    if (this._tool === "door" || this._tool === "window") {
+    if (
+      this._tool === "door" ||
+      this._tool === "passage" ||
+      this._tool === "window" ||
+      this._tool === "skylight"
+    ) {
       this._addOpening(this._tool, this._snap(raw.x), this._snap(raw.y));
       return;
     }
@@ -1187,23 +2048,18 @@ export class FloorplanCardEditor extends LitElement {
       this._capturePointer(ev);
       return;
     }
-    if (this._tool === "area") {
-      // Discrete clicks, like door/window — no drag capture/gesture pointer.
+    if (this._tool === "area" || this._tool === "roof") {
       const pt = this._snapAreaPoint(raw.x, raw.y);
-      if (!this._draftArea) {
-        this._draftArea = { points: [pt] };
+      if (this._draftArea) {
+        this._addAreaPoint(pt);
+        this._areaHover = null;
         return;
       }
-      const pts = this._draftArea.points;
-      const first = pts[0]!;
-      if (pts.length >= 3 && Math.hypot(pt.x - first.x, pt.y - first.y) <= ENDPOINT_SNAP) {
-        this._finishArea();
-        return;
-      }
-      const last = pts[pts.length - 1]!;
-      if (pt.x !== last.x || pt.y !== last.y) {
-        this._draftArea = { points: [...pts, pt] };
-      }
+      this._areaDragStart = { x: pt.x, y: pt.y };
+      this._areaDragCurrent = null;
+      this._areaDragMoved = false;
+      this._gesturePointer = ev.pointerId;
+      this._capturePointer(ev);
       return;
     }
     // Select tool, empty canvas: start a marquee (rubber-band) selection.
@@ -1222,17 +2078,36 @@ export class FloorplanCardEditor extends LitElement {
    * between — is dropped, so a canceled drag leaves no trace in undo.
    */
   private _cancelGesture(): void {
+    // The switcher's drag (issue #281) rolls back through here like every
+    // other gesture, which is what puts it on the Escape cascade and the
+    // no-buttons path without either of them naming it.
+    this._rollBackSwitcherDrag();
+    // Whatever the drag accumulated is about to be replaced by its snapshot.
+    this._dragMoves.cancel();
+    this._dragDirty = false;
     this._gesturePointer = null;
     this._draft = null;
     this._draftTracker = null;
     this._draftArea = null;
-    this._areaHover = null;
+    this._areaDragStart = null;
+    this._areaDragCurrent = null;
+    this._clearAreaDragTimer();
+    this._areaDragMoved = false;
     this._marquee = null;
     const drag = this._drag;
     this._drag = null;
     if (drag?.moved && drag.snapshot) {
-      this._history = this._history.filter((c) => c !== drag.snapshot);
-      this._emit(drag.snapshot);
+      this._history = drag.priorHistory ?? this._history.filter((c) => c !== drag.snapshot);
+      if (drag.emitted) {
+        this._emit(drag.snapshot);
+      } else {
+        // Nothing emitted while the drag was live, so the host still holds
+        // exactly this config: restore locally and spare it a full re-render.
+        // _lastEmitted stays as it is — it still describes the last thing
+        // actually emitted.
+        this._config = drag.snapshot;
+        this._watchedEntities = collectWatchedEntities(drag.snapshot);
+      }
       // The push at first movement cleared the redo stack; a canceled drag
       // must be a complete no-op, so put it back.
       this._future = drag.priorFuture ?? [];
@@ -1251,10 +2126,18 @@ export class FloorplanCardEditor extends LitElement {
 
   private _onCanvasMove(ev: PointerEvent): void {
     if (this._foreignPointer(ev)) return;
+    const target = ev.target as Element | null;
+    if (this._areaEdgeModifier === "join") {
+      const edge = target?.closest(".area-edge-hit, .area-edge-handle");
+      void edge;
+    }
     // A gesture with no buttons held means pointerup never reached us
     // (alt-tab, dialog retarget) — treat it as canceled instead of letting
     // the element chase the hovering mouse.
-    if (ev.buttons === 0 && (this._drag || this._draft || this._draftTracker || this._marquee)) {
+    if (
+      ev.buttons === 0 &&
+      (this._drag || this._draft || this._draftTracker || this._marquee || this._areaDragStart)
+    ) {
       this._cancelGesture();
       return;
     }
@@ -1273,7 +2156,39 @@ export class FloorplanCardEditor extends LitElement {
       };
       return;
     }
-    if (this._tool === "area" && this._draftArea) {
+    if ((this._tool === "area" || this._tool === "roof") && this._areaDragStart) {
+      const raw = this._toVirtual(ev, false);
+      const start = this._areaDragStart;
+      const current = { x: raw.x, y: raw.y };
+      this._areaDragCurrent = current;
+      if (this._areaDragMoved) {
+        this._updateAreaRectangleDraft(current);
+        return;
+      }
+      // Below the slop this is a click, not a rectangle drag — the same rule
+      // `_applyDrag` and the marquee use, so a press that jitters a few
+      // virtual units and then holds can't turn into an (empty) draft.
+      if (
+        !this._areaDragMoved &&
+        this._areaDragTimer === null &&
+        Math.hypot(current.x - start.x, current.y - start.y) > DRAG_SLOP
+      ) {
+        this._areaDragTimer = setTimeout(() => {
+          this._areaDragTimer = null;
+          const target = this._areaDragCurrent;
+          if (!this._areaDragStart || !target) return;
+          // The draft only becomes one once the snapped corner actually
+          // leaves the start cell — a pointer that wandered and came back is
+          // still a click (see `_updateAreaRectangleDraft`).
+          const snapped = { x: this._snap(target.x), y: this._snap(target.y) };
+          if (snapped.x === start.x && snapped.y === start.y) return;
+          this._areaDragMoved = true;
+          this._updateAreaRectangleDraft(target);
+        }, AREA_DRAG_HOLD_MS);
+      }
+      return;
+    }
+    if ((this._tool === "area" || this._tool === "roof") && this._draftArea) {
       const raw = this._toVirtual(ev, false);
       this._areaHover = this._snapAreaPoint(raw.x, raw.y);
       return;
@@ -1283,17 +2198,29 @@ export class FloorplanCardEditor extends LitElement {
       this._marquee = { ...this._marquee, x1: raw.x, y1: raw.y };
       return;
     }
-    if (this._drag) this._applyDrag(ev);
+    if (this._drag) {
+      const point = this._toVirtual(ev, false);
+      this._dragMoves.push({ ...point, altKey: ev.altKey });
+    }
   }
 
   private _onCanvasUp(ev: PointerEvent): void {
     if (this._foreignPointer(ev)) return;
+    // Land on the last position the pointer reported, not on whatever the
+    // previous frame caught — settle while _drag is still set.
+    this._dragMoves.settle();
     this._gesturePointer = null;
     if (this._tool === "wall" && this._draft) {
       const d = this._draft;
       this._draft = null;
       if (d.x1 !== d.x2 || d.y1 !== d.y2) {
-        const wall: Wall = { id: uid("wall"), ...d };
+        const t = this._defaultWallThickness;
+        const wall: Wall = {
+          id: uid("wall"),
+          ...d,
+          // The default stays out of the YAML, like every other default.
+          ...(t !== undefined && t !== WALL_THICKNESS ? { thickness: t } : {}),
+        };
         this._commitFloor({ walls: [...this._floor().walls, wall] });
         this._selection = [{ kind: "wall", id: wall.id }];
       }
@@ -1314,6 +2241,50 @@ export class FloorplanCardEditor extends LitElement {
       }
       return;
     }
+    if ((this._tool === "area" || this._tool === "roof") && this._areaDragStart) {
+      const start = this._areaDragStart;
+      const wasDrag = this._areaDragMoved;
+      const draft = this._draftArea;
+      this._clearAreaDragTimer();
+      this._areaDragStart = null;
+      this._areaDragCurrent = null;
+      this._areaDragMoved = false;
+      this._releasePointer(ev);
+
+      if (wasDrag && draft) {
+        const width = Math.abs(draft.points[1]!.x - draft.points[0]!.x);
+        const height = Math.abs(draft.points[3]!.y - draft.points[0]!.y);
+        if (width > 0 && height > 0) {
+          if (this._tool === "roof") {
+            const defaultWallHeight = this._config?.wallHeight ?? 60;
+            const roof: Roof = {
+              id: uid("roof"),
+              type: "gable",
+              points: draft.points,
+              height: Math.round(defaultWallHeight * 0.6),
+            };
+            this._commitFloor({ roofs: [...(this._floor().roofs ?? []), roof] });
+            this._selection = [{ kind: "roof", id: roof.id }];
+            this._tool = "select";
+          } else {
+            const points = rectAreaClamp(draft.points, this._floor().areas ?? [], { dx: 0, dy: 0 });
+            if (!rectAreaHasMinimumSize(points) || (this._floor().areas ?? []).some((other) => this._rectAreasOverlap({ id: "draft-area", points, showName: true }, other))) {
+              this._draftArea = null;
+              return;
+            }
+            const rect: Area = { id: uid("area"), points, showName: true };
+            this._commitFloor({ areas: [...(this._floor().areas ?? []), rect] });
+            this._selection = [{ kind: "area", id: rect.id }];
+            this._tool = "select";
+          }
+        }
+        this._draftArea = null;
+        return;
+      }
+
+      this._addAreaPoint(start);
+      return;
+    }
     if (this._marquee) {
       const m = this._marquee;
       this._marquee = null;
@@ -1332,6 +2303,7 @@ export class FloorplanCardEditor extends LitElement {
     if (this._drag) {
       this._drag = null;
       this._releasePointer(ev);
+      this._flushDrag();
     }
   }
 
@@ -1360,6 +2332,7 @@ export class FloorplanCardEditor extends LitElement {
       itemSize: DEFAULT_ITEM_SIZE,
       textSize: DEFAULT_TEXT_SIZE,
       wallThickness: WALL_THICKNESS,
+      hass: this.hass,
     }).filter((c) => !this._layerHidden[c.kind] && !this._layerLocked[c.kind]);
     const sameSpot =
       !!this._pickAnchor &&
@@ -1369,33 +2342,113 @@ export class FloorplanCardEditor extends LitElement {
     return cyclePick(candidates, this._selection, sameSpot) ?? sel;
   }
 
-  private _startDrag(ev: PointerEvent, sel: Sel, endpoint?: 1 | 2, areaVertex?: number): void {
+  private _startDrag(
+    ev: PointerEvent,
+    sel: Sel,
+    endpoint?: 1 | 2,
+    areaVertex?: number,
+    areaEdge?: number,
+    stripEnd?: 1 | 2,
+    spotAim?: boolean
+  ): void {
     if (this._tool !== "select") return;
     ev.stopPropagation();
     if (this._gesturePointer !== null) return;
-    this._canvasWrap?.focus();
-    // Endpoint/vertex handles always operate on that single element; every
+    this._canvasWrap?.focus({ preventScroll: true });
+    // Endpoint/vertex/edge handles always operate on that single element; every
     // other click goes through the overlap-aware picker (issue #52), which
-    // already excludes locked/hidden kinds from its candidates. A locked
-    // element's own shapes still render and take the initial pointerdown, so
-    // a plain (non-explicit) click on one still gets re-resolved to whatever
-    // unlocked element is really at that point, if any — only when the
-    // *final* pick is itself locked (an explicit handle on a locked element,
-    // or nothing unlocked was found and the picker fell back to `sel`) do we
-    // bail without selecting or dragging anything (Marco's fork, layers panel).
-    const explicitHandle = endpoint != null || areaVertex != null;
+    // already excludes locked/hidden layers (Layers panel). If the final pick
+    // is itself on a locked layer, bail without selecting or dragging.
+    const explicitHandle =
+      endpoint != null || areaVertex != null || areaEdge != null || stripEnd != null || !!spotAim;
     const pick = explicitHandle ? sel : this._resolvePick(ev, sel);
     if (this._layerLocked[pick.kind]) return;
     if (explicitHandle) this._selectOne(pick);
     else this._selectForPointer(ev, pick);
+    // A locked element selects but never drags (issue #191). Refused here
+    // rather than inside _applyDrag so it covers the handle branches too —
+    // a wall endpoint and an area vertex are written straight to the floor
+    // and never consult the drag snapshot that pins everything else.
+    // The selection above stands; nothing else happens. No `_drag`, no
+    // captured pointer and no `_gesturePointer`, so pointermove has nothing
+    // to apply — and `ev.stopPropagation()` at the top already kept the
+    // canvas marquee out of it.
+    if (isLocked(this._floor(), pick)) return;
     this._drag = {
       primary: pick,
       start: this._toVirtual(ev, false),
       orig: this._snapshotSelection(),
       endpoint,
       areaVertex,
+      areaEdge,
+      stripEnd,
+      spotAim,
     };
     if (pick.kind === "wall") this._drag.attached = this._attachedCorners(pick.id, endpoint);
+    if (stripEnd && pick.kind === "item")
+      this._drag.stripAutoSide =
+        this._floor().items.find((i) => i.id === pick.id)?.stripSide === undefined;
+    this._gesturePointer = ev.pointerId;
+    this._capturePointer(ev);
+  }
+
+  private _sideWallSegmentInfo(
+    area: Area,
+    side: RectAreaSide,
+    segmentIndex: number
+  ): { start: number; end: number; state: "wall" | "divider" } | undefined {
+    const raw = area.sideWalls?.[side];
+    const segments = rectAreaSideWallSegments(raw);
+    const seg = segments[segmentIndex];
+    if (!seg || seg.state === "none") return undefined;
+    return { start: seg.start, end: seg.end, state: seg.state };
+  }
+
+  private _startSideWallSegmentDrag(
+    ev: PointerEvent,
+    info: { area: Area; side: RectAreaSide; edgeIndex: number; segmentIndex: number },
+    mode: "segment" | "start" | "end"
+  ): void {
+    if (this._tool !== "select" || info.area.locked) return;
+    ev.stopPropagation();
+    ev.preventDefault();
+    if (this._gesturePointer !== null) return;
+    const seg = this._sideWallSegmentInfo(info.area, info.side, info.segmentIndex);
+    if (!seg) return;
+    const pointer = this._toVirtual(ev, false);
+    const selectedWallSegment = this._selectedWallSegment;
+    const nextSelectedWallSegment = {
+      areaId: info.area.id,
+      side: info.side,
+      edgeIndex: info.edgeIndex,
+      segmentIndex: info.segmentIndex,
+    };
+    this._selection = [];
+    if (selectedWallSegment &&
+        selectedWallSegment.areaId === info.area.id &&
+        selectedWallSegment.side === info.side &&
+        selectedWallSegment.edgeIndex === info.edgeIndex &&
+        selectedWallSegment.segmentIndex === info.segmentIndex) {
+      this._selectedWallSegment = selectedWallSegment;
+    } else {
+      this._selectedWallSegment = nextSelectedWallSegment;
+    }
+    this._canvasWrap?.focus({ preventScroll: true });
+    this._drag = {
+      primary: { kind: "area", id: info.area.id },
+      start: pointer,
+      orig: this._snapshotSelection(),
+      sideWallSegment: {
+        areaId: info.area.id,
+        side: info.side,
+        segmentIndex: info.segmentIndex,
+        mode,
+        start: seg.start,
+        end: seg.end,
+        lastPointer: pointer,
+        state: seg.state,
+      },
+    };
     this._gesturePointer = ev.pointerId;
     this._capturePointer(ev);
   }
@@ -1410,6 +2463,12 @@ export class FloorplanCardEditor extends LitElement {
     const f = this._floor();
     const m = new Map<string, OrigPos>();
     for (const s of this._selection) {
+      // What is not snapshotted does not move. That is the whole mechanism
+      // for a pinned member of a group drag (issue #191): the delta is still
+      // taken from the primary, and _applyDelta only writes the elements this
+      // map names — so dragging a group by an unlocked handle leaves the
+      // locked ones exactly where they were.
+      if (isLocked(f, s)) continue;
       if (s.kind === "wall") {
         const w = f.walls.find((x) => x.id === s.id);
         if (w) m.set(`wall:${w.id}`, { kind: "wall", x1: w.x1, y1: w.y1, x2: w.x2, y2: w.y2 });
@@ -1428,6 +2487,12 @@ export class FloorplanCardEditor extends LitElement {
       } else if (s.kind === "area") {
         const a = (f.areas ?? []).find((x) => x.id === s.id);
         if (a) m.set(`area:${a.id}`, { kind: "polygon", points: a.points.map((p) => ({ ...p })) });
+      } else if (s.kind === "roof") {
+        const r = (f.roofs ?? []).find((x) => x.id === s.id);
+        if (r) m.set(`roof:${r.id}`, { kind: "polygon", points: r.points.map((p) => ({ ...p })) });
+      } else if (s.kind === "panel") {
+        const p = floorPanels(f).find((x) => x.id === s.id);
+        if (p) m.set(`panel:${p.id}`, { kind: "pt", x: p.x, y: p.y });
       } else {
         // tracker — stored by top-left corner.
         const tr = (f.trackers ?? []).find((x) => x.id === s.id);
@@ -1437,27 +2502,148 @@ export class FloorplanCardEditor extends LitElement {
     return m;
   }
 
-  private _applyDrag(ev: PointerEvent): void {
+  /**
+   * Keep full-side-adjacent rectangle rooms synchronized while one side moves.
+   *
+   * Returns the updated `areas` array plus the ids of rooms that actually
+   * coupled to the primary room during this move.
+   */
+  private _coupleRectAreaSharedEdges(
+    primaryId: string,
+    points: AreaPoint[],
+    delta: { dx: number; dy: number },
+    areas: readonly Area[],
+    movingSide?: RectAreaSide,
+    movingBoundary?: number
+  ): { areas: Area[]; coupledIds: Set<string> } {
+    return coupleRectAreaSharedEdges(primaryId, points, delta, areas, movingSide, movingBoundary);
+  }
+
+  private _rectAreasOverlap(a: Area, b: Area): boolean {
+    const aXs = a.points.map((p) => p.x);
+    const aYs = a.points.map((p) => p.y);
+    const bXs = b.points.map((p) => p.x);
+    const bYs = b.points.map((p) => p.y);
+    return (
+      Math.max(...aXs) > Math.min(...bXs) &&
+      Math.min(...aXs) < Math.max(...bXs) &&
+      Math.max(...aYs) > Math.min(...bYs) &&
+      Math.min(...aYs) < Math.max(...bYs)
+    );
+  }
+
+  /**
+   * Limit a shared-edge resize against rooms that are not part of the current
+   * shared component. A coupled neighbor can encounter a new room after the
+   * drag starts, so clamping only the primary room is insufficient.
+   */
+  private _coupledEdgeResize(
+    primaryId: string,
+    moving: Area,
+    delta: { dx: number; dy: number },
+    areas: readonly Area[],
+    movingSide: RectAreaSide,
+    movingBoundary?: number
+  ): { areas: Area[]; coupledIds: Set<string>; delta: { dx: number; dy: number } } {
+    return coupledEdgeResize(primaryId, moving, delta, areas, movingSide, movingBoundary);
+  }
+
+  private _applyDrag(p: DragMove): void {
     const drag = this._drag!;
-    const p = this._toVirtual(ev, false);
     // First *effective* movement: snapshot for undo now, not at pointerdown,
     // so a plain selection click — including the ~1px jitter real clicks and
     // taps produce — doesn't spam history or wipe the redo stack. Threshold
     // matches the marquee's click-vs-drag test.
     if (!drag.moved) {
-      if (Math.hypot(p.x - drag.start.x, p.y - drag.start.y) <= 4) return;
+      if (Math.hypot(p.x - drag.start.x, p.y - drag.start.y) <= DRAG_SLOP) return;
       drag.moved = true;
       drag.priorFuture = this._future;
+      drag.priorHistory = this._history;
       this._pushHistory();
       drag.snapshot = this._history[this._history.length - 1];
     }
     const f = this._floor();
 
+    if (drag.sideWallSegment) {
+      const segDrag = drag.sideWallSegment;
+      const area = (f.areas ?? []).find((x) => x.id === segDrag.areaId);
+      if (!area) return;
+
+      const moveX = p.x - segDrag.lastPointer.x;
+      const moveY = p.y - segDrag.lastPointer.y;
+
+      const nextArea = applyAreaWallSegmentDrag(area, {
+        areaId: segDrag.areaId,
+        side: segDrag.side,
+        segmentIndex: segDrag.segmentIndex,
+        mode: segDrag.mode,
+        start: segDrag.start,
+        end: segDrag.end,
+        state: segDrag.state,
+      }, moveX, moveY);
+      if (!nextArea) return;
+      const nextSegments = rectAreaSideWallSegments(nextArea.sideWalls?.[segDrag.side]);
+      const nextSegment = nextSegments[segDrag.segmentIndex];
+      if (!nextSegment || nextSegment.state !== segDrag.state) return;
+      segDrag.start = nextSegment.start;
+      segDrag.end = nextSegment.end;
+      segDrag.lastPointer = p;
+      this._updateArea(area.id, { sideWalls: nextArea.sideWalls });
+      return;
+    }
+
+    // One end of an LED strip (issue #298): the other end stays put, and the
+    // dragged one snaps exactly as a wall being drawn does — corners first,
+    // then straight runs, then the grid — so a strip lays along its wall.
+    if (drag.primary.kind === "item" && drag.stripEnd) {
+      const it = f.items.find((i) => i.id === drag.primary.id);
+      const run = it ? stripRun(it) : undefined;
+      if (!it || !run) return;
+      const fixed = drag.stripEnd === 1 ? { x: run.x2, y: run.y2 } : { x: run.x1, y: run.y1 };
+      const target = this._snapWallEnd(fixed.x, fixed.y, p.x, p.y);
+      // Dragged onto the other end, the run has no direction left: keep the
+      // last one rather than flipping it to 0°.
+      if (Math.hypot(target.x - fixed.x, target.y - fixed.y) < MIN_STRIP_LENGTH) return;
+      // Written end-first, so the strip's first end stays its first and a
+      // one-sided strip keeps lighting the same room.
+      const ends =
+        drag.stripEnd === 1
+          ? ([target.x, target.y, fixed.x, fixed.y] as const)
+          : ([fixed.x, fixed.y, target.x, target.y] as const);
+      const next: Partial<FloorItem> = stripFromEnds(...ends);
+      // Laid onto a wall, a strip lit on both sides would light the room
+      // behind it too: light the side the device was on before the drag.
+      // Re-decided every frame, so dragging it off the wall again undoes it.
+      if (drag.stripAutoSide) {
+        const before = drag.orig.get(`item:${it.id}`);
+        next.stripSide =
+          before?.kind === "pt"
+            ? stripSideOnWall(f.walls, ...ends, before, (x, y) => !!areaContainingPoint(f, x, y))
+            : undefined;
+      }
+      this._emitFloor({ items: f.items.map((i) => (i.id === it.id ? { ...i, ...next } : i)) });
+      return;
+    }
+
+    // A spot's aiming handle (issue #388): the cone turns to point at the
+    // pointer, in whole degrees, and settles on the nearest 45° when close to
+    // it so a beam aims squarely along or across a room.
+    if (drag.primary.kind === "item" && drag.spotAim) {
+      const it = f.items.find((i) => i.id === drag.primary.id);
+      if (!it || Math.hypot(p.x - it.x, p.y - it.y) < 1) return;
+      const deg = (Math.atan2(p.x - it.x, -(p.y - it.y)) * 180) / Math.PI;
+      let bearing = Math.round(((deg % 360) + 360) % 360);
+      const square = Math.round(bearing / 45) * 45;
+      if (!p.altKey && Math.abs(bearing - square) <= SPOT_AIM_SNAP) bearing = square % 360;
+      this._emitFloor({ items: f.items.map((i) => (i.id === it.id ? { ...i, glowDirection: bearing } : i)) });
+      return;
+    }
+
     // Single wall endpoint handle: snaps to nearby wall corners. Coincident
     // corners of other walls travel along (Alt detaches), so dragging a room
     // corner stretches the room (issue #30).
     if (drag.endpoint) {
-      const attach = ev.altKey ? [] : (drag.attached ?? []);
+      const attach = p.altKey ? [] : (drag.attached ?? []);
       // The moving cluster must not be a snap candidate for itself — the
       // dragged corner would stick to its own last emitted position.
       const moving = new Set<string>([
@@ -1491,17 +2677,155 @@ export class FloorplanCardEditor extends LitElement {
     if (drag.primary.kind === "area" && drag.areaVertex != null) {
       const idx = drag.areaVertex;
       const target = this._snapAreaPoint(p.x, p.y, { areaId: drag.primary.id, vertexIndex: idx });
-      const areas = (f.areas ?? []).map((a) =>
-        a.id === drag.primary.id
-          ? { ...a, points: a.points.map((pt, i) => (i === idx ? target : pt)) }
-          : a
+      const moving = (f.areas ?? []).find((a) => a.id === drag.primary.id)!;
+      let points = isRectArea(moving.points)
+        ? rectAreaVertexResize(moving.points, idx, target)
+        : isRectilinearArea(moving.points)
+          ? rectilinearAreaVertexResize(moving.points, idx, target)
+        : moving.points.map((pt, i) => (i === idx ? target : pt));
+      const delta = { dx: target.x - moving.points[idx]!.x, dy: target.y - moving.points[idx]!.y };
+      const vertexSides: RectAreaSide[] = isRectArea(moving.points)
+        ? [RECT_AREA_SIDES[(idx + 3) % 4], RECT_AREA_SIDES[idx]]
+        : [];
+      let coupled = { areas: f.areas ?? [], coupledIds: new Set<string>() };
+      for (const side of vertexSides) {
+        const next = this._coupleRectAreaSharedEdges(drag.primary.id, moving.points, delta, coupled.areas, side);
+        coupled = {
+          areas: next.areas,
+          coupledIds: new Set([...coupled.coupledIds, ...next.coupledIds]),
+        };
+      }
+      // Below minimum size the resize is rejected: emit the floor as it was
+      // before this frame, so the neighbours the coupling loop moved are not
+      // left displaced against a primary that snapped back — shared edges stay
+      // coincident on the frame that refuses the move.
+      if (isRectArea(moving.points) && !rectAreaHasMinimumSize(points)) {
+        this._emitFloor({ areas: f.areas ?? [] });
+        return;
+      }
+      this._emitFloor({
+        areas: coupled.areas.map((a) => (a.id === drag.primary.id ? { ...a, points } : a)),
+      });
+      return;
+    }
+
+    if (drag.primary.kind === "roof" && drag.areaVertex != null) {
+      const idx = drag.areaVertex;
+      const target = { x: this._snap(p.x), y: this._snap(p.y) };
+      const moving = (f.roofs ?? []).find((r) => r.id === drag.primary.id);
+      if (moving) {
+        const points = isRectArea(moving.points)
+          ? rectAreaVertexResize(moving.points, idx, target)
+          : moving.points.map((pt, i) => (i === idx ? target : pt));
+        this._emitFloor({
+          roofs: (f.roofs ?? []).map((r) => (r.id === drag.primary.id ? { ...r, points } : r)),
+        });
+      }
+      return;
+    }
+
+    // Single Area edge handle: move one wall of a rectangle while the opposite
+    // wall stays fixed, so the room can be pushed or pulled without moving the
+    // whole shape.
+    if (drag.primary.kind === "area" && drag.areaEdge != null) {
+      if (Math.hypot(p.x - drag.start.x, p.y - drag.start.y) <= RECT_AREA_EPSILON) return;
+      const idx = drag.areaEdge;
+      const target = { x: this._snap(p.x), y: this._snap(p.y) };
+      const moving = (f.areas ?? []).find((a) => a.id === drag.primary.id)!;
+      const edgeStart = moving.points[idx % moving.points.length]!;
+      const edgeEnd = moving.points[(idx + 1) % moving.points.length]!;
+      const horizontal = Math.abs(edgeStart.y - edgeEnd.y) < RECT_AREA_EPSILON;
+      editorDebug("_applyDrag:area-edge-before", {
+        areaId: moving.id,
+        edgeIndex: idx,
+        dragStart: drag.start,
+        pointer: p,
+        target,
+        moving,
+        edgeStart,
+        edgeEnd,
+        horizontal,
+      });
+
+      let points: AreaPoint[];
+      if (isRectArea(moving.points)) {
+        points = rectAreaEdgeResize(moving.points, idx, target);
+      } else {
+        const delta = horizontal ? target.y - edgeStart.y : target.x - edgeStart.x;
+        const moveIndices = new Set([idx, (idx + 1) % moving.points.length]);
+        points = moving.points.map((pt, i) =>
+          moveIndices.has(i)
+            ? {
+                ...pt,
+                ...(horizontal ? { y: pt.y + delta } : { x: pt.x + delta }),
+              }
+            : { ...pt }
+        );
+      }
+
+      if (!isRectArea(moving.points) && !isValidRectilinearAreaResize(moving.points, points)) {
+        this._emitFloor({ areas: f.areas ?? [] });
+        return;
+      }
+
+      const movedEdgeStart = points[idx % points.length]!;
+      const delta = horizontal
+        ? { dx: 0, dy: movedEdgeStart.y - edgeStart.y }
+        : { dx: movedEdgeStart.x - edgeStart.x, dy: 0 };
+      const movingSide = this._rectAreaEdgeSide(moving, idx);
+      const coupled = this._coupledEdgeResize(
+        drag.primary.id,
+        moving,
+        delta,
+        f.areas ?? [],
+        movingSide,
+        horizontal ? edgeStart.y : edgeStart.x
       );
-      this._emitFloor({ areas });
+      const uncoupled = (coupled.areas ?? []).filter(
+        (a) => a.id !== drag.primary.id && !coupled.coupledIds.has(a.id)
+      );
+      const sharedPoints = coupled.coupledIds.size
+        ? coupled.areas.find((a) => a.id === drag.primary.id)?.points ?? points
+        : points;
+      if (isRectArea(sharedPoints)) {
+        points = rectAreaClamp(sharedPoints, uncoupled, coupled.delta);
+      }
+      editorDebug("_applyDrag:area-edge-after", {
+        areaId: moving.id,
+        edgeIndex: idx,
+        movingSide,
+        delta,
+        coupledIds: Array.from(coupled.coupledIds),
+        primaryPoints: points,
+        coupledAreas: coupled.areas,
+      });
+      if (isRectArea(points) && !rectAreaHasMinimumSize(points)) {
+        editorDebug("_applyDrag:area-edge-reject", {
+          areaId: moving.id,
+          points,
+          message: "minimum size violation, floor unchanged",
+        });
+        this._emitFloor({ areas: f.areas ?? [] });
+        return;
+      }
+      this._emitFloor({
+        areas: coupled.areas.map((a) => (a.id === drag.primary.id ? { ...a, points } : a)),
+      });
       return;
     }
 
     // Single opening: keep the wall-snapping (and angle alignment) behavior.
-    if (this._selection.length === 1 && drag.primary.kind === "opening") {
+    // Skylights are exempt — they belong to the ceiling, so there is no wall
+    // for one to snap to, and snapping one anyway was actively hostile: drag a
+    // roof light past a partition and it jumped onto it and span to its angle,
+    // which is not a thing a hole in a ceiling does.
+    if (
+      this._selection.length === 1 &&
+      drag.primary.kind === "opening" &&
+      !openingIsSkylight(
+        f.openings.find((o) => o.id === drag.primary.id) ?? { type: "door" as const }
+      )
+    ) {
       const orig = drag.orig.get(`opening:${drag.primary.id}`);
       if (orig && orig.kind === "pt") {
         const rawX = orig.x + (p.x - drag.start.x);
@@ -1533,7 +2857,7 @@ export class FloorplanCardEditor extends LitElement {
     // Whole-wall drag: shared corners of neighboring walls follow (issue #30),
     // unless Alt detaches or the neighbor is itself part of the selection
     // (then it already translated with the group).
-    if (drag.attached?.length && !ev.altKey) {
+    if (drag.attached?.length && !p.altKey) {
       const walls = (patch.walls ?? f.walls).map((w) => {
         let out = w;
         for (const a of drag.attached!) {
@@ -1562,7 +2886,7 @@ export class FloorplanCardEditor extends LitElement {
     // preventDefault suppresses native mousedown focusing, so focus explicitly.
     ev.preventDefault();
     if (this._gesturePointer !== null) return;
-    this._canvasWrap?.focus();
+    this._canvasWrap?.focus({ preventScroll: true });
     const pick = this._resolvePick(ev, sel);
     if (this._layerLocked[pick.kind]) return;
     this._selectForPointer(ev, pick);
@@ -1582,15 +2906,17 @@ export class FloorplanCardEditor extends LitElement {
       this._cancelGesture();
       return;
     }
-    if (this._drag) this._applyDrag(ev);
+    if (this._drag) this._dragMoves.push({ ...this._toVirtual(ev, false), altKey: ev.altKey });
   }
 
   private _onOverlayUp(ev: PointerEvent): void {
     if (this._foreignPointer(ev)) return;
+    this._dragMoves.settle();
     this._gesturePointer = null;
     if (this._drag) {
       this._drag = null;
       this._releasePointer(ev, ev.currentTarget as Element);
+      this._flushDrag();
     }
   }
 
@@ -1598,7 +2924,21 @@ export class FloorplanCardEditor extends LitElement {
 
   private _addOpening(type: OpeningType, x: number, y: number): void {
     const f = this._floor();
-    const snap = snapToWall(x, y, f.walls, WALL_SNAP);
+    // A skylight is a hole in the ceiling, so there is no wall to drop it onto
+    // and none to take an angle from: it lands where you clicked, square to
+    // the plan, and stays there. Every other opening still snaps.
+    const skylight = type === "skylight";
+    const snap = skylight ? undefined : snapToWall(x, y, f.walls, WALL_SNAP);
+    // A door, window or passage belongs in a wall (issue #428). A click out of
+    // reach of every wall used to leave one floating at angle 0, drawn in 3D
+    // as a free-standing leaf; now it places nothing, keeps the tool, and says
+    // why in the context bar. Openings already floating in a saved plan, or
+    // dragged off a wall, are untouched — this is only the click that creates.
+    if (!skylight && !snap) {
+      this._openingMiss = type;
+      return;
+    }
+    this._openingMiss = null;
     const o: Opening = {
       id: uid(type),
       type,
@@ -1606,8 +2946,12 @@ export class FloorplanCardEditor extends LitElement {
       y: snap?.y ?? y,
       // User-editable from the door/window context bar so opening size can be
       // set BEFORE placing (the previous hardcoded 60 forced place-then-resize).
-      length: this._defaultOpeningLength,
+      length: skylight ? this._defaultSkylightLength : this._defaultOpeningLength,
       angle: snap?.angle ?? 0,
+      // Its second side, which only a skylight has. Written out rather than
+      // left to the default so the very first drag of the Width field has
+      // something to move, and so the plan says what it drew.
+      ...(skylight ? { width: this._defaultSkylightWidth } : {}),
     };
     this._commitFloor({ openings: [...f.openings, o] });
     this._selection = [{ kind: "opening", id: o.id }];
@@ -1677,15 +3021,75 @@ export class FloorplanCardEditor extends LitElement {
     this._tool = "select";
   }
 
-  /** Close the in-progress Area draft into a committed polygon and select it. */
+  /** Close the in-progress Area or Roof draft into a committed polygon and select it. */
   private _finishArea(): void {
     if (!this._draftArea || this._draftArea.points.length < 3) return;
-    const area: Area = { id: uid("area"), points: this._draftArea.points, showName: true };
-    this._commitFloor({ areas: [...(this._floor().areas ?? []), area] });
-    this._selection = [{ kind: "area", id: area.id }];
+    if (this._tool === "roof") {
+      const defaultWallHeight = this._config?.wallHeight ?? 60;
+      const roof: Roof = {
+        id: uid("roof"),
+        type: "gable",
+        points: this._draftArea.points,
+        height: Math.round(defaultWallHeight * 0.6),
+      };
+      this._commitFloor({ roofs: [...(this._floor().roofs ?? []), roof] });
+      this._selection = [{ kind: "roof", id: roof.id }];
+    } else {
+      const area: Area = { id: uid("area"), points: this._draftArea.points, showName: true };
+      this._commitFloor({ areas: [...(this._floor().areas ?? []), area] });
+      this._selection = [{ kind: "area", id: area.id }];
+    }
     this._draftArea = null;
     this._areaHover = null;
     this._tool = "select";
+  }
+
+  private _clearAreaDragTimer(): void {
+    if (this._areaDragTimer === null) return;
+    clearTimeout(this._areaDragTimer);
+    this._areaDragTimer = null;
+  }
+
+  private _roomWallSegments(floor: Floor): Wall[] {
+    return (floor.areas ?? []).flatMap((area) =>
+      rectAreaSideWalls(area.id, area.points, area.sideWalls ?? {}).filter((wall) => !wall.divider)
+    );
+  }
+
+  private _updateAreaRectangleDraft(target: AreaPoint): void {
+    const start = this._areaDragStart;
+    if (!start) return;
+    const snapped = { x: this._snap(target.x), y: this._snap(target.y) };
+    const rawPoints = rectAreaPoints({ x0: start.x, y0: start.y, x1: snapped.x, y1: snapped.y });
+    if (this._tool === "roof") {
+      this._draftArea = { points: rawPoints };
+    } else {
+      this._draftArea = {
+        points: rectAreaClamp(
+          rawPoints,
+          this._floor().areas ?? [],
+          { dx: snapped.x - start.x, dy: snapped.y - start.y }
+        ),
+      };
+    }
+  }
+
+  /** Add one polygon vertex, or close the draft when clicking its start. */
+  private _addAreaPoint(pt: AreaPoint): void {
+    if (!this._draftArea) {
+      this._draftArea = { points: [pt] };
+      return;
+    }
+    const pts = this._draftArea.points;
+    const first = pts[0]!;
+    if (pts.length >= 3 && Math.hypot(pt.x - first.x, pt.y - first.y) <= ENDPOINT_SNAP) {
+      this._finishArea();
+      return;
+    }
+    const last = pts[pts.length - 1]!;
+    if (pt.x !== last.x || pt.y !== last.y) {
+      this._draftArea = { points: [...pts, pt] };
+    }
   }
 
   private _addText(): void {
@@ -1706,7 +3110,60 @@ export class FloorplanCardEditor extends LitElement {
     this._tool = "select";
   }
 
+  private _addPanel(): void {
+    const f = this._floor();
+    const spot = this._findFreeSpot(
+      this._snap(this._config.width / 2),
+      this._snap(this._config.height / 2),
+      floorPanels(f)
+    );
+    const p: FloorInfoPanel = {
+      id: uid("panel"),
+      x: spot.x,
+      y: spot.y,
+      title: "Panel",
+      style: "card",
+      // Linked to the room it sits in (or the nearest one), so a new panel
+      // gets a leader line straight away.
+      targetType: "area",
+      showLeaderLine: true,
+      showIn2D: true,
+      showIn3D: true,
+      metrics: [],
+    };
+    this._commitFloor({ panels: [...floorPanels(f), p] });
+    this._selection = [{ kind: "panel", id: p.id }];
+    this._tool = "select";
+  }
+
+  private _isInheritedItem(id: string): boolean {
+    return this.localDevicesOnly && !!this.inheritedItemIdsByFloor.get(this._floor().id)?.has(id);
+  }
+
+  private _hasInheritedSelection(): boolean {
+    return this.localDevicesOnly && (!!this._selectedWallSegment || this._selection.some(
+      sel => sel.kind !== "item" || this._isInheritedItem(sel.id)));
+  }
+
   private _deleteSelected(): void {
+    if (this._hasInheritedSelection()) return;
+    const selectedWallSegment = this._selectedWallSegment;
+    if (selectedWallSegment) {
+      const f = this._floor();
+      const area = (f.areas ?? []).find((candidate) => candidate.id === selectedWallSegment.areaId);
+      if (!area) {
+        this._clearSelectedWallSegment();
+        return;
+      }
+      const nextArea = removeAreaWallSegment(area, selectedWallSegment.side, selectedWallSegment.segmentIndex);
+      if (!nextArea) {
+        this._clearSelectedWallSegment();
+        return;
+      }
+      this._updateArea(area.id, { sideWalls: nextArea.sideWalls });
+      this._clearSelectedWallSegment();
+      return;
+    }
     if (!this._selection.length) return;
     const f = this._floor();
     const wIds = this._idsOfKind("wall");
@@ -1716,6 +3173,8 @@ export class FloorplanCardEditor extends LitElement {
     const fIds = this._idsOfKind("furniture");
     const trIds = this._idsOfKind("tracker");
     const aIds = this._idsOfKind("area");
+    const rIds = this._idsOfKind("roof");
+    const pIds = this._idsOfKind("panel");
     this._commitFloor({
       walls: f.walls.filter((w) => !wIds.has(w.id)),
       openings: f.openings.filter((o) => !oIds.has(o.id)),
@@ -1724,6 +3183,8 @@ export class FloorplanCardEditor extends LitElement {
       furniture: f.furniture.filter((fu) => !fIds.has(fu.id)),
       trackers: (f.trackers ?? []).filter((tr) => !trIds.has(tr.id)),
       areas: (f.areas ?? []).filter((a) => !aIds.has(a.id)),
+      roofs: (f.roofs ?? []).filter((r) => !rIds.has(r.id)),
+      panels: floorPanels(f).filter((p) => !pIds.has(p.id)),
     });
     this._clearSel();
   }
@@ -1731,6 +3192,7 @@ export class FloorplanCardEditor extends LitElement {
   // ---- clipboard (copy / paste / duplicate) ------------------------------
 
   private _copy(): void {
+    if (this._hasInheritedSelection()) { this._clipboard = null; return; }
     if (!this._selection.length) return;
     const f = this._floor();
     const wIds = this._idsOfKind("wall");
@@ -1740,6 +3202,8 @@ export class FloorplanCardEditor extends LitElement {
     const fIds = this._idsOfKind("furniture");
     const trIds = this._idsOfKind("tracker");
     const aIds = this._idsOfKind("area");
+    const rIds = this._idsOfKind("roof");
+    const pIds = this._idsOfKind("panel");
     this._clipboard = structuredClone({
       walls: f.walls.filter((w) => wIds.has(w.id)),
       openings: f.openings.filter((o) => oIds.has(o.id)),
@@ -1748,6 +3212,8 @@ export class FloorplanCardEditor extends LitElement {
       furniture: f.furniture.filter((fu) => fIds.has(fu.id)),
       trackers: (f.trackers ?? []).filter((tr) => trIds.has(tr.id)),
       areas: (f.areas ?? []).filter((a) => aIds.has(a.id)),
+      roofs: (f.roofs ?? []).filter((r) => rIds.has(r.id)),
+      panels: floorPanels(f).filter((p) => pIds.has(p.id)),
     });
   }
 
@@ -1759,8 +3225,14 @@ export class FloorplanCardEditor extends LitElement {
     // Fall back to the grid when snap is explicitly off (`0`) to avoid overlap.
     const off = this._resolvedSnap || this.grid;
     const f = this._floor();
+    // A pasted copy is never pinned (issue #191). It lands offset from the
+    // original and the first thing anyone does with it is put it somewhere —
+    // inheriting the lock would hand back a copy that cannot be moved into
+    // place, which reads as the paste being broken rather than as a lock.
+    const loose = { locked: undefined };
     const newWalls: Wall[] = cb.walls.map((w) => ({
       ...w,
+      ...loose,
       id: uid("wall"),
       x1: w.x1 + off,
       y1: w.y1 + off,
@@ -1769,38 +3241,57 @@ export class FloorplanCardEditor extends LitElement {
     }));
     const newOpenings: Opening[] = cb.openings.map((o) => ({
       ...o,
+      ...loose,
       id: uid(o.type),
       x: o.x + off,
       y: o.y + off,
     }));
     const newItems: FloorItem[] = cb.items.map((it) => ({
       ...it,
+      ...loose,
       id: uid("item"),
       x: it.x + off,
       y: it.y + off,
     }));
     const newTexts: FloorText[] = cb.texts.map((t) => ({
       ...t,
+      ...loose,
       id: uid("text"),
       x: t.x + off,
       y: t.y + off,
     }));
     const newFurn: Furniture[] = cb.furniture.map((fu) => ({
       ...fu,
+      ...loose,
       id: uid("furn"),
       x: fu.x + off,
       y: fu.y + off,
     }));
     const newTrackers: Tracker[] = (cb.trackers ?? []).map((tr) => ({
       ...tr,
+      ...loose,
       id: uid("tracker"),
       x: tr.x + off,
       y: tr.y + off,
     }));
     const newAreas: Area[] = (cb.areas ?? []).map((a) => ({
       ...a,
+      ...loose,
       id: uid("area"),
       points: a.points.map((p) => ({ x: p.x + off, y: p.y + off })),
+    }));
+    const newRoofs: Roof[] = (cb.roofs ?? []).map((r) => ({
+      ...r,
+      ...loose,
+      id: uid("roof"),
+      points: r.points.map((p) => ({ x: p.x + off, y: p.y + off })),
+    }));
+    const newPanels: FloorInfoPanel[] = (cb.panels ?? []).map((p: FloorInfoPanel) => ({
+      ...p,
+      ...loose,
+      id: uid("panel"),
+      x: p.x + off,
+      y: p.y + off,
     }));
     this._commitFloor({
       walls: [...f.walls, ...newWalls],
@@ -1810,6 +3301,8 @@ export class FloorplanCardEditor extends LitElement {
       furniture: [...f.furniture, ...newFurn],
       trackers: [...(f.trackers ?? []), ...newTrackers],
       areas: [...(f.areas ?? []), ...newAreas],
+      roofs: [...(f.roofs ?? []), ...newRoofs],
+      panels: [...floorPanels(f), ...newPanels],
     });
     this._selection = [
       ...newWalls.map((w) => ({ kind: "wall" as const, id: w.id })),
@@ -1819,19 +3312,56 @@ export class FloorplanCardEditor extends LitElement {
       ...newFurn.map((fu) => ({ kind: "furniture" as const, id: fu.id })),
       ...newTrackers.map((tr) => ({ kind: "tracker" as const, id: tr.id })),
       ...newAreas.map((a) => ({ kind: "area" as const, id: a.id })),
+      ...newRoofs.map((r) => ({ kind: "roof" as const, id: r.id })),
+      ...newPanels.map((p) => ({ kind: "panel" as const, id: p.id })),
     ];
     this._tool = "select";
   }
 
   private _duplicate(): void {
+    if (this._hasInheritedSelection()) return;
     this._copy();
     this._paste();
+  }
+
+  /**
+   * Pin (or release) every selected element (issue #191). One history entry
+   * for the whole selection, since it is one press.
+   *
+   * `undefined` rather than `false` when releasing: unlocked is the default,
+   * so a released element goes back to saying nothing about it rather than
+   * leaving `locked: false` behind in the YAML.
+   */
+  private _setLocked(locked: boolean): void {
+    if (this._hasInheritedSelection()) return;
+    if (!this._selection.length) return;
+    const f = this._floor();
+    // `undefined` rather than `false` when releasing: unlocked is the default,
+    // so a released element goes back to saying nothing about it rather than
+    // leaving `locked: false` behind in the YAML.
+    const flag = locked || undefined;
+    const set = <T extends { id: string; locked?: boolean }>(xs: readonly T[], kind: SelKind) => {
+      const ids = this._idsOfKind(kind);
+      return xs.map((x) => (ids.has(x.id) ? { ...x, locked: flag } : x));
+    };
+    // One _commitFloor for the whole selection — one press, one undo step.
+    this._commitFloor({
+      walls: set(f.walls, "wall"),
+      openings: set(f.openings, "opening"),
+      items: set(f.items, "item"),
+      texts: set(f.texts, "text"),
+      furniture: set(f.furniture, "furniture"),
+      trackers: set(f.trackers ?? [], "tracker"),
+      areas: set(f.areas ?? [], "area"),
+      roofs: set(f.roofs ?? [], "roof"),
+    });
   }
 
   // ---- floors -------------------------------------------------------------
 
   /** Add a floor that reuses the current floor's walls (fresh ids) and nothing else. */
   private _addFloor(): void {
+    if (this.localDevicesOnly) return;
     const walls = this._floor().walls.map((w) => ({ ...w, id: uid("wall") }));
     const n = (this._config.floors?.length ?? 1) + 1;
     const floor = makeFloor(`Floor ${n}`, walls);
@@ -1847,6 +3377,7 @@ export class FloorplanCardEditor extends LitElement {
     if (id === this._activeFloorId) return;
     this._activeFloorId = id;
     this._clearSel();
+    this._endTraceMode();
   }
 
   /**
@@ -1911,7 +3442,12 @@ export class FloorplanCardEditor extends LitElement {
     const floors = this._config.floors ?? [];
     if (floors.length <= 1) return;
     const idx = floors.findIndex((f) => f.id === this._activeFloorId);
-    const remaining = floors.filter((f) => f.id !== this._activeFloorId);
+    const deleted = this._activeFloorId;
+    this._setTrace(undefined, deleted);
+    this._endTraceMode();
+    this._refFloors = new Map([...this._refFloors].filter(([id, ref]) => id !== deleted && ref.floorId !== deleted));
+    this._traceBusy = this._traceLoads.size > 0;
+    const remaining = floors.filter((f) => f.id !== deleted);
     this._commit({ ...this._config, floors: remaining });
     this._activeFloorId = remaining[Math.max(0, idx - 1)].id;
     this._clearSel();
@@ -1930,6 +3466,7 @@ export class FloorplanCardEditor extends LitElement {
   }
 
   private _updateItem(id: string, partial: Partial<FloorItem>): void {
+    if (this._isInheritedItem(id)) return;
     this._commitFloor({
       items: this._floor().items.map((it) => (it.id === id ? { ...it, ...partial } : it)),
     });
@@ -1943,7 +3480,14 @@ export class FloorplanCardEditor extends LitElement {
 
   private _updateFurniture(id: string, partial: Partial<Furniture>): void {
     this._commitFloor({
-      furniture: this._floor().furniture.map((f) => (f.id === id ? { ...f, ...partial } : f)),
+      furniture: this._floor().furniture.map((f) => {
+        if (f.id !== id) return f;
+        const next = { ...f, ...partial };
+        if (partial.visibility === undefined && "visibility" in partial) {
+          delete next.visibility;
+        }
+        return next;
+      }),
     });
   }
 
@@ -1959,6 +3503,100 @@ export class FloorplanCardEditor extends LitElement {
     this._commitFloor({
       areas: (this._floor().areas ?? []).map((a) => (a.id === id ? { ...a, ...partial } : a)),
     });
+  }
+
+  private _updateRoof(id: string, partial: Partial<Roof>): void {
+    this._commitFloor({
+      roofs: (this._floor().roofs ?? []).map((r) => (r.id === id ? { ...r, ...partial } : r)),
+    });
+  }
+
+  private _updatePanel(id: string, partial: Partial<FloorInfoPanel>): void {
+    this._commitFloor({
+      panels: floorPanels(this._floor()).map((p) => (p.id === id ? { ...p, ...partial } : p)),
+    });
+  }
+
+  private _createRoofFromArea(a: Area): void {
+    const defaultWallHeight = this._config?.wallHeight ?? 60;
+    const roof: Roof = {
+      id: uid("roof"),
+      type: "gable",
+      points: a.points.map((p) => ({ ...p })),
+      height: Math.round(defaultWallHeight * 0.6),
+    };
+    this._commitFloor({
+      roofs: [...(this._floor().roofs ?? []), roof],
+    });
+    this._selection = [{ kind: "roof", id: roof.id }];
+  }
+
+  private _elementsUnderRoof(r: Roof): {
+    areas: Area[];
+    items: FloorItem[];
+    furniture: Furniture[];
+    trackers: Tracker[];
+  } {
+    const floor = this._floor();
+    const rc = polygonCentroid(r.points);
+    const areas = (floor.areas ?? []).filter((a) => {
+      const ac = polygonCentroid(a.points);
+      return (
+        pointInPolygon(r.points, ac.x, ac.y) ||
+        a.points.some((p) => pointInPolygon(r.points, p.x, p.y)) ||
+        pointInPolygon(a.points, rc.x, rc.y) ||
+        r.points.some((p) => pointInPolygon(a.points, p.x, p.y))
+      );
+    });
+    const items = (floor.items ?? []).filter((it) => pointInPolygon(r.points, it.x, it.y));
+    const furniture = (floor.furniture ?? []).filter((fu) => pointInPolygon(r.points, fu.x, fu.y));
+    const trackers = (floor.trackers ?? []).filter((tr) =>
+      pointInPolygon(r.points, tr.x + tr.w / 2, tr.y + tr.h / 2)
+    );
+    return { areas, items, furniture, trackers };
+  }
+
+  private _roofsOverArea(a: Area): Roof[] {
+    const ac = polygonCentroid(a.points);
+    return (this._floor().roofs ?? []).filter((r) => {
+      const rc = polygonCentroid(r.points);
+      return (
+        pointInPolygon(r.points, ac.x, ac.y) ||
+        a.points.some((p) => pointInPolygon(r.points, p.x, p.y)) ||
+        pointInPolygon(a.points, rc.x, rc.y) ||
+        r.points.some((p) => pointInPolygon(a.points, p.x, p.y))
+      );
+    });
+  }
+
+  private _roofsOverPoint(x: number, y: number): Roof[] {
+    return (this._floor().roofs ?? []).filter((r) => pointInPolygon(r.points, x, y));
+  }
+
+  private _renderRoofChips(roofs: readonly Roof[], label = "Roof above:"): TemplateResult | typeof nothing {
+    if (!roofs.length) return nothing;
+    return html`
+      <div class="related-elements">
+        <div class="related-label">${label}</div>
+        <div class="related-chips">
+          ${roofs.map(
+            (r) => html`
+              <button
+                class="chip-btn"
+                title="Select this roof"
+                @click=${() => {
+                  this._selection = [{ kind: "roof", id: r.id }];
+                  this._liveEditKey = null;
+                }}
+              >
+                <ha-icon icon="mdi:home-outline"></ha-icon>
+                ${`Roof · ${r.type ? r.type.charAt(0).toUpperCase() + r.type.slice(1) : "Roof"}`}
+              </button>
+            `
+          )}
+        </div>
+      </div>
+    `;
   }
 
   /** Drop the HA-area link but keep the name the user sees on the plan. */
@@ -2009,6 +3647,88 @@ export class FloorplanCardEditor extends LitElement {
    * Every colour in this editor is one of these. It lived as eight copies of
    * the same markup before the colour rules below needed a ninth.
    */
+  /**
+   * The plan's named colours (issue #265), usable and deduped.
+   */
+  private _palette(): PaletteColor[] {
+    return paletteEntries(this._config?.palette);
+  }
+
+  /**
+   * The dropdown that puts a named colour into a colour field, or `nothing`
+   * when the plan has no palette.
+   *
+   * Rendering nothing is the point of the empty case: a plan that never names a
+   * colour should see the editor it saw before this feature existed, not a
+   * dropdown with one greyed-out entry in it. The control appears the moment
+   * the first name is added under Project and disappears with the last.
+   *
+   * Choosing a name stores a `var()` reference rather than the colour itself,
+   * which is what makes the link live — see `src/palette.ts`. Choosing "Custom"
+   * writes back the colour the name currently resolves to, so leaving the
+   * palette breaks the link without changing what is on screen.
+   */
+  private _renderPalettePicker(
+    value: string | undefined,
+    onCommit: (color: string | undefined) => void
+  ): TemplateResult | typeof nothing {
+    const palette = this._palette();
+    if (!palette.length) return nothing;
+    // Only a slug the palette actually has counts as "on a name". A reference
+    // to a name that is gone matches no <option>, so the browser falls back to
+    // showing "Custom…" while this thought otherwise — and picking "Custom…"
+    // would then commit the dangling value back unchanged, spending an undo
+    // step on nothing. Reading it as custom is also what the plan shows, since
+    // a dangling reference is not a colour.
+    const slug = paletteRefSlug(value);
+    const current = slug && palette.some((p) => paletteSlug(p.name) === slug) ? slug : undefined;
+    // `.value` as well as `?selected`: the attribute only sets what the option
+    // defaults to, and once the user has picked from this dropdown the option is
+    // dirty and stops following it. Selecting another element, or undoing, would
+    // otherwise leave the control showing a name the field is not on — and
+    // picking "Custom…" from that stale state does nothing, because the field
+    // was never on a name to leave.
+    return html`
+      <select
+        class="palette-pick"
+        title="Use one of the plan's named colours"
+        .value=${current ?? ""}
+        @change=${(e: Event) => {
+          const slug = (e.target as HTMLSelectElement).value;
+          if (!slug) {
+            // Back to a literal: keep what is drawn, drop the link. Nothing to
+            // do if the field was never on a name — committing the value it
+            // already has would spend an undo step on no change.
+            if (current) onCommit(resolvePaletteColor(value, palette) as string);
+            return;
+          }
+          const hit = palette.find((p) => paletteSlug(p.name) === slug);
+          if (hit) onCommit(paletteRef(hit.name));
+        }}
+      >
+        <option value="" ?selected=${!current}>Custom…</option>
+        ${palette.map(
+          (p) => html`<option
+            value=${paletteSlug(p.name)}
+            ?selected=${paletteSlug(p.name) === current}
+          >
+            ${p.name}
+          </option>`
+        )}
+      </select>
+    `;
+  }
+
+  /**
+   * What an `<input type="color">` should show for a stored value: the literal
+   * colour a palette reference names, since the swatch cannot resolve a var()
+   * and would sit on black instead.
+   */
+  private _swatchValue(value: string | undefined, fallback: string): string {
+    const resolved = resolvePaletteColor(value, this._config?.palette);
+    return typeof resolved === "string" && resolved ? resolved : fallback;
+  }
+
   private _renderColorRow(opts: {
     label: string;
     value: string | undefined;
@@ -2026,7 +3746,7 @@ export class FloorplanCardEditor extends LitElement {
         <input
           type="color"
           title=${opts.title ?? nothing}
-          .value=${opts.value ?? opts.swatch}
+          .value=${this._swatchValue(opts.value, opts.swatch)}
           @input=${(e: Event) => opts.onLive((e.target as HTMLInputElement).value)}
         />
         <input
@@ -2035,6 +3755,7 @@ export class FloorplanCardEditor extends LitElement {
           .value=${opts.value ?? ""}
           @change=${(e: Event) => opts.onCommit((e.target as HTMLInputElement).value || undefined)}
         />
+        ${this._renderPalettePicker(opts.value, opts.onCommit)}
       </div>
     `;
   }
@@ -2065,9 +3786,7 @@ export class FloorplanCardEditor extends LitElement {
   }
 
   /**
-   * The device's icon, rendered here rather than up in the form (issue #127):
-   * it is the same setting the state rules below override, so it belongs
-   * beside them — like "Active color" beside the colours those rules replace.
+   * The device's default icon. State rules under Style can override it.
    *
    * Unlike the colour it stays on screen once rules exist, because rules do
    * *not* replace it: a rule with no icon of its own falls through to this
@@ -2076,7 +3795,7 @@ export class FloorplanCardEditor extends LitElement {
    * drawing.
    */
   private _renderItemIconRow(it: FloorItem): TemplateResult {
-    const title = "Icon for this device; a state rule below can swap it";
+    const title = "Icon for this device; state rules under Style can override it";
     return html`
       <div class="row wide">
         <label title=${title}>Icon</label>
@@ -2088,7 +3807,7 @@ export class FloorplanCardEditor extends LitElement {
         })}
       </div>
       ${it.stateColor?.length
-        ? html`<p class="hint rule-note">Shown while no rule below names an icon of its own.</p>`
+        ? html`<p class="hint rule-note">Shown when no state rule specifies an icon.</p>`
         : nothing}
     `;
   }
@@ -2108,9 +3827,29 @@ export class FloorplanCardEditor extends LitElement {
    */
   private static readonly OPENING_GROUPS = [
     // What it is, and how it is drawn.
-    ["Shape", ["type", "motion", "length", "sash", "hinge", "opens", "slide", "style", "angle"]],
+    // `width` and `ceilingHeight` are the skylight's two; `openingForm` only
+    // offers them for one, so they cost every other opening nothing but a
+    // name in this list. `sill` is the same for a window.
+    ["Shape", [
+      "type",
+      "motion",
+      "length",
+      "width",
+      "ceilingHeight",
+      "sill",
+      "openingHeight", "paneCount", "doorPanelCount",
+      ...Array.from({ length: 8 }, (_, i) => ["Height", "Material"].map(k => `doorPanel${i}${k}`)).flat(),
+      ...Array.from({ length: 8 }, (_, i) => ["Height", "Motion", "Entity", "Invert"].map((key) => `pane${i}${key}`)).flat(),
+      "sash",
+      "sashSpan",
+      "hinge",
+      "opens",
+      "slide",
+      "style",
+      "angle",
+    ]],
     // Which contacts drive it — the opening's own, before the shutter's.
-    ["What it reads", ["entity", "secondaryEntity", "invert"]],
+    ["What it reads", ["entity", "secondaryEntity", "tiltEntity", "tiltThreshold", "tiltFull", "invert"]],
     // How it behaves toward the sun (issue #177), which is neither shape nor
     // state but gets asked about as its own thing.
     ["Sunlight", ["glazed", "sunlight"]],
@@ -2135,10 +3874,31 @@ export class FloorplanCardEditor extends LitElement {
   ] as const;
 
   private static readonly FURNITURE_GROUPS = [
-    ["Shape", ["type", "hand", "w", "h", "angle"]],
-    ["What it reads", ["entity"]],
+    ["Shape", ["type", "hand", "w", "h", "height3d", "elevationFrom", "angle"]],
+    ["What it reads", ["entity", "invert"]],
     // What clicking it does — a staircase that changes floor (issue #121).
-    ["Behavior", ["goToFloor"]],
+    ["Behavior", ["goToFloor", "tap_action", "hold_action", "double_tap_action", "showIcon"]],
+  ] as const;
+
+  /** Project → View: one `projectDisplayForm`, in the order the fields render. */
+  private static readonly DISPLAY_GROUPS = [
+    [
+      "View",
+      [
+        "view",
+        "appearance",
+        "showViewControls",
+        "showExport",
+        "furniture3d",
+        "furnitureSeparateSection",
+        "furnitureSectionHeight",
+        "wallHeight",
+        "wallOpacity",
+      ],
+    ],
+    ["Rotation", ["rotation", "rotationPortrait", "rotationLandscape"]],
+    ["Size", ["overlayScale", "overlayMinWidth", "compactHeader"]],
+    ["Rooms", ["zoomedOverlayAuto", "zoomedOverlayScale", "roomFocusControls", "roomFocusInterval", "zoomControls"]],
   ] as const;
 
   private static readonly TRACKER_GROUPS = [
@@ -2146,50 +3906,62 @@ export class FloorplanCardEditor extends LitElement {
     ["Marker", ["dotSize"]],
   ] as const;
 
-  /**
-   * One titled group of the element panel, with a rule above it.
-   *
-   * The device panel had grown to two dozen controls in one flat run, in the
-   * order they had been added rather than any order you would look for them
-   * in. Grouping them costs a heading and a hairline each; what it buys is
-   * that "where do I set the label position" has an answer you can guess.
-   *
-   * The heading is a disclosure button and the group starts collapsed (issue
-   * #205): headings you can skim beat controls you have to scroll past, and
-   * the panel now opens as a table of contents for the element. See
-   * `_openGroups` for why the open set is keyed by title.
-   *
-   * Collapsed means *not rendered*, not hidden — so a closed group's `ha-form`
-   * costs nothing, and reopening it rebuilds from `data` the same way a
-   * selection change does.
-   *
-   * Takes the content rather than a field list because a group is rarely all
-   * `ha-form` — the readings list, the icon row and the colour pickers are
-   * hand-rolled, and they belong *inside* the group whose subject they share.
-   */
-  private _renderGroup(title: string, ...content: unknown[]): TemplateResult {
-    const open = this._openGroups.has(title);
-    return html`
-      <div class="cfg-group ${open ? "open" : ""}">
-        <button
-          class="cfg-group-title"
-          type="button"
-          aria-expanded=${open}
-          @click=${() => this._toggleGroup(title)}
-        >
-          <ha-icon icon=${open ? "mdi:chevron-down" : "mdi:chevron-right"}></ha-icon>
-          <span>${title}</span>
-        </button>
-        ${open ? content : nothing}
-      </div>
-    `;
+  private get _projectPages(): readonly InspectorPage[] {
+    return this.localDevicesOnly ? AREA_PROJECT_PAGES : PROJECT_PAGES;
   }
 
-  /** Open a collapsed config group, or collapse an open one. */
-  private _toggleGroup(title: string): void {
-    const next = new Set(this._openGroups);
-    if (!next.delete(title)) next.add(title);
-    this._openGroups = next;
+  /** Flat headings within the selected category; no nested disclosure state. */
+  private _renderGroup(title: string, ...content: unknown[]): TemplateResult {
+    const pages = this._projectOpen ? this._projectPages : SELECTION_PAGES[this._primary()?.kind ?? "wall"];
+    const active = this._projectOpen ? this._projectPage : this._selectionPage;
+    if (!pages.find((page) => page.id === active)?.groups.includes(title)) return html`${nothing}`;
+    const label = ({
+      "What it reads": "Sensor readings", Behavior: "Tap, hold & double-tap",
+      Look: "Plan style", Project: "Canvas", Color: "State colors",
+      Floor: `Storey · ${this._floor().name}`,
+      "Floor image": `Background · ${this._floor().name}`,
+    } as Record<string, string>)[title] ?? title;
+    const codeSwitch = title === "Behavior" && customElements.get("ha-yaml-editor")
+      ? html`<button type="button" class="cfg-group-mode" aria-pressed=${this._actionYaml}
+          @click=${() => { this._actionYaml = !this._actionYaml; this._actionYamlError = ""; }}
+        >${this._actionYaml ? "Show visual editor" : "Show code editor"}</button>`
+      : nothing;
+    return html`<section class="cfg-group" data-group=${title}>
+      <div class="cfg-group-head"><h3 class="cfg-group-title">${label}</h3>${codeSwitch}</div>${content}
+    </section>`;
+  }
+
+  /** Tabs and in-panel shortcuts share draft, scroll and keyboard-focus handling. */
+  private async _choosePage(id: string, project = false): Promise<void> {
+    this._numberDraft = undefined;
+    this._activeConditionsRef = undefined;
+    if (project) this._projectPage = id;
+    else this._selectionPage = id;
+    this.renderRoot.querySelector<HTMLElement>(".side")?.scrollTo({ top: 0 });
+    await this.updateComplete;
+    this.renderRoot.querySelector<HTMLElement>(`#${project ? "project" : "object"}-category-${id}`)?.focus({ preventScroll: true });
+  }
+
+  private _renderPagePicker(pages: readonly InspectorPage[], project: boolean): TemplateResult | typeof nothing {
+    if (pages.length < 2) return nothing;
+    const active = project ? this._projectPage : this._selectionPage;
+    const prefix = project ? "project" : "object";
+    return html`<div class="settings-category ${pages.length === 4 ? "two-columns" : ""}"
+      role="tablist" aria-label=${project ? "Project settings" : "Object settings"}
+      @keydown=${(event: KeyboardEvent) => {
+        if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
+        event.preventDefault();
+        event.stopPropagation();
+        const index = pages.findIndex((page) => page.id === active);
+        const next = event.key === "Home" ? 0 : event.key === "End" ? pages.length - 1
+          : (index + (event.key === "ArrowRight" ? 1 : -1) + pages.length) % pages.length;
+        void this._choosePage(pages[next].id, project);
+      }}>
+      ${pages.map((page) => html`<button role="tab" id=${`${prefix}-category-${page.id}`}
+        data-page=${page.id} aria-selected=${active === page.id} tabindex=${active === page.id ? 0 : -1}
+        aria-controls=${`${prefix}-settings-page`} title=${page.hint ?? page.label}
+        @click=${() => this._choosePage(page.id, project)}>${page.label}</button>`)}
+    </div>`;
   }
 
   /**
@@ -2378,7 +4150,7 @@ export class FloorplanCardEditor extends LitElement {
                 : html`<span class="cond hint">any other value</span>`}
             <input
               type="color"
-              .value=${rule.color || "#ff0000"}
+              .value=${this._swatchValue(rule.color, "#ff0000")}
               @input=${(e: Event) => patch(i, { color: (e.target as HTMLInputElement).value })}
             />
             <input
@@ -2388,6 +4160,7 @@ export class FloorplanCardEditor extends LitElement {
               .value=${rule.color ?? ""}
               @change=${(e: Event) => patch(i, { color: (e.target as HTMLInputElement).value })}
             />
+            ${this._renderPalettePicker(rule.color, (color) => patch(i, { color: color ?? "" }))}
             ${opts?.icons
               ? // Empty means "keep the device's icon", so the device's icon is
                 // the placeholder — the rule shows what leaving it blank gives
@@ -2423,6 +4196,99 @@ export class FloorplanCardEditor extends LitElement {
         >
           <ha-icon icon="mdi:plus"></ha-icon>Add rule
         </button>
+      </div>
+    `;
+  }
+
+  /**
+   * Dedicated visibility inspector group using Home Assistant's native card conditions editor
+   * (<ha-card-conditions-editor>) and real-time status indication (Issue #310).
+   */
+  private _renderFurnitureVisibility(f: Furniture): TemplateResult {
+    return this._renderVisibilityConditions(
+      f.id,
+      f.visibility,
+      isFurnitureVisible(f, this.hass),
+      "Control when this piece appears on the floorplan. In the editor, hidden furniture is dimmed so it can still be moved or edited.",
+      (visibility) => this._updateFurniture(f.id, { visibility })
+    );
+  }
+
+  /**
+   * The same conditions editor for a device (issue #407). It sits under the
+   * older hide options; a device shows only when both allow it.
+   */
+  private _renderItemVisibility(it: FloorItem): TemplateResult {
+    // Set apart from the hide toggles above, or the status pill reads as theirs.
+    return html`
+      <div class="item-visibility-conditions">
+        <div class="visibility-subtitle">Card conditions</div>
+        ${this._renderVisibilityConditions(
+          it.id,
+          it.visibility,
+          isItemVisible(it, this.hass),
+          "Show or hide this device using Home Assistant's card conditions (state, screen size, user, time, location). In the editor, hidden devices are dimmed so they can still be moved or edited.",
+          (visibility) => this._updateItem(it.id, { visibility })
+        )}
+      </div>
+    `;
+  }
+
+  private _renderVisibilityConditions(
+    id: string,
+    visibility: VisibilityCondition[] | undefined,
+    isVisible: boolean,
+    hint: string,
+    commit: (visibility: VisibilityCondition[] | undefined) => void
+  ): TemplateResult {
+    const hasConditions = Array.isArray(visibility) && visibility.length > 0;
+
+    let statusText: string;
+    let statusClass: string;
+    let statusIcon: string;
+
+    if (!hasConditions) {
+      statusText = "Always visible";
+      statusClass = "status-neutral";
+      statusIcon = "mdi:eye-outline";
+    } else if (isVisible) {
+      statusText = "Visible on floorplan (Conditions met)";
+      statusClass = "status-met";
+      statusIcon = "mdi:check-circle-outline";
+    } else {
+      statusText = "Hidden on floorplan (Condition not met)";
+      statusClass = "status-unmet";
+      statusIcon = "mdi:eye-off-outline";
+    }
+
+    const effectiveVisibility = visibility ?? EMPTY_VISIBILITY;
+    const conditions =
+      this._activeConditionsRef?.id === id &&
+      configsEqual(this._activeConditionsRef.conditions, effectiveVisibility)
+        ? this._activeConditionsRef.conditions
+        : effectiveVisibility;
+
+    return html`
+      <div class="visibility-group">
+        <div class="visibility-status-row">
+          <span class="visibility-status-badge ${statusClass}">
+            <ha-icon .icon=${statusIcon}></ha-icon>
+            <span>${statusText}</span>
+          </span>
+        </div>
+        <p class="hint">${hint}</p>
+        <ha-card-conditions-editor
+          .hass=${this.hass}
+          .conditions=${conditions}
+          @value-changed=${(e: CustomEvent<{ value: VisibilityCondition[] }>) => {
+            e.stopPropagation();
+            const val = e.detail?.value;
+            const next = Array.isArray(val) && val.length > 0 ? val : undefined;
+            this._activeConditionsRef = { id, conditions: val ?? EMPTY_VISIBILITY };
+            if (configsEqual(next, visibility)) return;
+            commit(next);
+          }}
+        ></ha-card-conditions-editor>
       </div>
     `;
   }
@@ -2555,6 +4421,7 @@ export class FloorplanCardEditor extends LitElement {
   }
 
   private _updateItemLive(id: string, partial: Partial<FloorItem>): void {
+    if (this._isInheritedItem(id)) return;
     this._beginLive("item", id, partial);
     this._emitFloor({
       items: this._floor().items.map((it) => (it.id === id ? { ...it, ...partial } : it)),
@@ -2571,7 +4438,14 @@ export class FloorplanCardEditor extends LitElement {
   private _updateFurnitureLive(id: string, partial: Partial<Furniture>): void {
     this._beginLive("furniture", id, partial);
     this._emitFloor({
-      furniture: this._floor().furniture.map((f) => (f.id === id ? { ...f, ...partial } : f)),
+      furniture: this._floor().furniture.map((f) => {
+        if (f.id !== id) return f;
+        const next = { ...f, ...partial };
+        if (partial.visibility === undefined && "visibility" in partial) {
+          delete next.visibility;
+        }
+        return next;
+      }),
     });
   }
 
@@ -2586,6 +4460,20 @@ export class FloorplanCardEditor extends LitElement {
     this._beginLive("area", id, partial);
     this._emitFloor({
       areas: (this._floor().areas ?? []).map((a) => (a.id === id ? { ...a, ...partial } : a)),
+    });
+  }
+
+  private _updateRoofLive(id: string, partial: Partial<Roof>): void {
+    this._beginLive("roof", id, partial);
+    this._emitFloor({
+      roofs: (this._floor().roofs ?? []).map((r) => (r.id === id ? { ...r, ...partial } : r)),
+    });
+  }
+
+  private _updatePanelLive(id: string, partial: Partial<FloorInfoPanel>): void {
+    this._beginLive("panel", id, partial);
+    this._emitFloor({
+      panels: floorPanels(this._floor()).map((p) => (p.id === id ? { ...p, ...partial } : p)),
     });
   }
 
@@ -2608,7 +4496,7 @@ export class FloorplanCardEditor extends LitElement {
 
   /** Route a form patch to the right per-kind update helper (commit or burst). */
   private _applyElementPatch(
-    kind: "opening" | "item" | "text" | "furniture" | "tracker" | "wall" | "area",
+    kind: "opening" | "item" | "text" | "furniture" | "tracker" | "wall" | "area" | "roof" | "panel",
     id: string,
     patch: Record<string, unknown>,
     live: boolean
@@ -2642,6 +4530,14 @@ export class FloorplanCardEditor extends LitElement {
         if (live) this._updateAreaLive(id, patch);
         else this._updateArea(id, patch);
         break;
+      case "roof":
+        if (live) this._updateRoofLive(id, patch);
+        else this._updateRoof(id, patch);
+        break;
+      case "panel":
+        if (live) this._updatePanelLive(id, patch);
+        else this._updatePanel(id, patch);
+        break;
     }
   }
 
@@ -2650,7 +4546,8 @@ export class FloorplanCardEditor extends LitElement {
   // ---- zoom ----------------------------------------------------------------
 
   private _setZoom(z: number): void {
-    this._zoom = Math.min(3, Math.max(0.5, Math.round(z * 100) / 100));
+    this._fitToViewport = false;
+    this._zoom = Math.min(3, Math.max(0.01, Math.round(z * 100) / 100));
   }
 
   /** Ctrl/Cmd + wheel zooms the canvas (also catches trackpad pinch); plain wheel scrolls. */
@@ -2660,10 +4557,43 @@ export class FloorplanCardEditor extends LitElement {
     this._setZoom(this._zoom - Math.sign(ev.deltaY) * 0.1);
   }
 
-  /** Reset to 100% (where the stage fits the wrap width) and scroll home. */
+  private _onCanvasScroll(): void {
+    const wrap = this._canvasWrap;
+    if (!wrap) return;
+    const previous = this._canvasScroll;
+    this._recordCanvasScroll(wrap);
+    if (!previous || (previous.left === wrap.scrollLeft && previous.top === wrap.scrollTop)) return;
+    // Hiding/enlarging the preview can clamp the offset. A pan within an
+    // unchanged viewport is manual, including scrolling back to the origin.
+    if (previous.width === wrap.clientWidth && previous.height === wrap.clientHeight) {
+      this._fitToViewport = false;
+    }
+  }
+
+  private _recordCanvasScroll(wrap: HTMLElement): void {
+    this._canvasScroll = { left: wrap.scrollLeft, top: wrap.scrollTop,
+      width: wrap.clientWidth, height: wrap.clientHeight };
+  }
+
+  private _scrollCanvas(left: number, top: number): void {
+    const wrap = this._canvasWrap;
+    if (!wrap) return;
+    wrap.scrollTo({ left, top, behavior: "instant" });
+    // Read back the clamped position; scroll events are delivered later.
+    this._recordCanvasScroll(wrap);
+  }
+
+  /** Fit both dimensions, including tall plans in a docked or fullscreen canvas. */
   private _fitView(): void {
-    this._setZoom(1);
-    this._canvasWrap?.scrollTo({ top: 0, left: 0 });
+    this._fitToViewport = true;
+    const wrap = this._canvasWrap;
+    if (!wrap?.clientWidth || !wrap.clientHeight) return;
+    // Use the full viewport width even while a vertical scrollbar is present:
+    // fitting removes it. Rounding down avoids reintroducing one at the edge.
+    const width = wrap.getBoundingClientRect().width - 2;
+    const fit = (wrap.clientHeight * this._config.width) / (width * this._config.height);
+    this._zoom = Math.max(0.01, Math.min(1, Math.floor(fit * 100) / 100));
+    this._scrollCanvas(0, 0);
   }
 
   /** One-line description of the selected element for the Element header. */
@@ -2677,11 +4607,17 @@ export class FloorplanCardEditor extends LitElement {
       case "opening": {
         const o = f.openings.find((x) => x.id === sel.id);
         if (!o) return "Opening";
-        return `${o.type === "door" ? "Door" : "Window"} · ${Math.round(o.length)} units`;
+        // A skylight reports both its sides, because it has both and because
+        // that is the pair you are adjusting — one number for a rectangle
+        // reads as half an answer.
+        if (openingIsSkylight(o))
+          return `Skylight · ${Math.round(o.length)}×${Math.round(skylightWidth(o))}`;
+        const name = o.type === "door" ? "Door" : openingIsPassage(o) ? "Passage" : "Window";
+        return `${name} · ${Math.round(o.length)} units`;
       }
       case "item": {
         const it = f.items.find((x) => x.id === sel.id);
-        return it?.entity ? `Device · ${it.entity}` : "Device";
+        return it?.entity ? String(it.name || entityNameText(this.hass, it.entity) || it.entity) : "Device";
       }
       case "text": {
         const t = f.texts.find((x) => x.id === sel.id);
@@ -2697,8 +4633,19 @@ export class FloorplanCardEditor extends LitElement {
       }
       case "area": {
         const a = (f.areas ?? []).find((x) => x.id === sel.id);
-        if (!a) return "Area";
-        return `Area · ${a.name || `${a.points.length}-point`}`;
+        if (!a) return "Room";
+        return `Room · ${a.name || `${a.points.length}-point`}`;
+      }
+      case "roof": {
+        const r = (f.roofs ?? []).find((x) => x.id === sel.id);
+        if (!r) return "Roof";
+        const style = r.type ? r.type.charAt(0).toUpperCase() + r.type.slice(1) : "Roof";
+        return `Roof · ${style} (${r.points.length}-pt)`;
+      }
+      case "panel": {
+        const p = floorPanels(f).find((x) => x.id === sel.id);
+        if (!p) return "Panel";
+        return `Panel · ${p.title || "Telemetry"}`;
       }
       default: {
         const tr = (f.trackers ?? []).find((x) => x.id === sel.id);
@@ -2728,6 +4675,697 @@ export class FloorplanCardEditor extends LitElement {
     return lines;
   }
 
+  // -------------------------------------------------------------------------
+  // Trace template — editor-only tracing paper (see editor-trace.ts)
+  // -------------------------------------------------------------------------
+
+  /** The active floor's template, if one is loaded. */
+  private _trace(): TraceTemplate | undefined {
+    return this._traces.get(this._activeFloorId);
+  }
+
+  /** Replace (or with `undefined`, drop) a floor's template — the active one by default. */
+  private _setTrace(next: TraceTemplate | undefined, floorId = this._activeFloorId): void {
+    if (!next) this._traceLoads.delete(floorId);
+    const prev = this._traces.get(floorId);
+    // A rendered PDF page is a few MB of PNG; free it as soon as nothing shows it.
+    if (prev && prev.src !== next?.src) URL.revokeObjectURL(prev.src);
+    const map = new Map(this._traces);
+    if (next) map.set(floorId, next);
+    else map.delete(floorId);
+    this._traces = map;
+  }
+
+  private _patchTrace(patch: Partial<TraceTemplate>): void {
+    const t = this._trace();
+    if (t) this._setTrace({ ...t, ...patch });
+  }
+
+  private _endTraceMode(): void {
+    this._traceMode = null;
+    this._traceDrag = null;
+    this._traceCalib = { distance: this._traceCalib.distance };
+  }
+
+  private _startTraceMode(mode: "move" | "calibrate"): void {
+    if (this._traceMode === mode) {
+      this._endTraceMode();
+      return;
+    }
+    this._endTraceMode();
+    // Tracing is only useful with the template showing.
+    this._patchTrace({ visible: true });
+    this._traceMode = mode;
+    this._canvasWrap?.focus({ preventScroll: true });
+  }
+
+  private async _loadTrace(file: File): Promise<void> {
+    this._traceBusy = true;
+    this._traceError = "";
+    // The floor it was loaded for, even if you switch floors while a PDF renders.
+    const floorId = this._activeFloorId;
+    const token = Symbol();
+    this._traceLoads.set(floorId, token);
+    try {
+      const r = await loadTraceFile(file);
+      if (this._traceLoads.get(floorId) !== token) {
+        URL.revokeObjectURL(r.src);
+        return;
+      }
+      const prev = this._traces.get(floorId);
+      // Replacing a plan keeps the placement you already calibrated when the
+      // new raster is the same shape — a revised print of the same drawing.
+      const keep = prev && prev.pw === r.pw && prev.ph === r.ph;
+      this._setTrace(
+        {
+          src: r.src,
+          name: file.name,
+          pw: r.pw,
+          ph: r.ph,
+          ...(keep
+            ? { x: prev.x, y: prev.y, scale: prev.scale, rotation: prev.rotation }
+            : { ...fitTrace(r.pw, r.ph, this._config.width, this._config.height), rotation: 0 }),
+          opacity: prev?.opacity ?? TRACE_DEFAULT_OPACITY,
+          visible: true,
+          page: r.page,
+          pages: r.pages,
+          file: isPdf(file) ? file : undefined,
+        },
+        floorId
+      );
+    } catch (err) {
+      if (this._traceLoads.get(floorId) === token) this._traceError = err instanceof Error ? err.message : String(err);
+    } finally {
+      if (this._traceLoads.get(floorId) === token) this._traceLoads.delete(floorId);
+      this._traceBusy = this._traceLoads.size > 0;
+    }
+  }
+
+  /** Show another page of the loaded PDF, keeping the placement. */
+  private async _setTracePage(page: number): Promise<void> {
+    const t = this._trace();
+    if (!t?.file || page === t.page) return;
+    const floorId = this._activeFloorId;
+    const token = Symbol();
+    this._traceLoads.set(floorId, token);
+    this._traceBusy = true;
+    this._traceError = "";
+    try {
+      const r = await renderPdfPage(t.file, page);
+      // Removed or replaced while this page rendered: drop the render.
+      if (this._traceLoads.get(floorId) !== token || this._traces.get(floorId)?.src !== t.src) {
+        URL.revokeObjectURL(r.src);
+        return;
+      }
+      // Pages of one set are usually the same sheet size; if this one isn't,
+      // keep its width on the canvas rather than its pixel scale.
+      const scale = r.pw === t.pw ? t.scale : (t.pw * t.scale) / r.pw;
+      this._setTrace(
+        { ...this._traces.get(floorId)!, src: r.src, pw: r.pw, ph: r.ph, page: r.page, scale },
+        floorId
+      );
+    } catch (err) {
+      if (this._traceLoads.get(floorId) === token) this._traceError = err instanceof Error ? err.message : String(err);
+    } finally {
+      if (this._traceLoads.get(floorId) === token) this._traceLoads.delete(floorId);
+      this._traceBusy = this._traceLoads.size > 0;
+    }
+  }
+
+  /** The floor shown under the active one, if it still exists and isn't itself. */
+  private _refFloor(): Floor | undefined {
+    const ref = this._refFloors.get(this._activeFloorId);
+    if (!ref || ref.floorId === this._activeFloorId) return undefined;
+    return (this._config.floors ?? []).find((f) => f.id === ref.floorId);
+  }
+
+  private _setRefFloor(next: { floorId: string; opacity: number } | undefined): void {
+    const map = new Map(this._refFloors);
+    if (next) map.set(this._activeFloorId, next);
+    else map.delete(this._activeFloorId);
+    this._refFloors = map;
+  }
+
+  /** The reference floor's walls: faint, dashed where they are dividers, never hit. */
+  private _renderRefFloor(): TemplateResult | typeof nothing {
+    const ref = this._refFloor();
+    if (!ref?.walls.length) return nothing;
+    const opacity = this._refFloors.get(this._activeFloorId)?.opacity ?? REF_FLOOR_OPACITY;
+    return svg`<g class="ref-floor" opacity=${opacity} pointer-events="none">
+      ${ref.walls.map(
+        (w) => svg`<line x1=${w.x1} y1=${w.y1} x2=${w.x2} y2=${w.y2}
+                         class=${w.divider ? "divider" : ""}
+                         stroke-width=${w.kind === "railing"
+                           ? WALL_THICKNESS / 3
+                           : (w.thickness ?? WALL_THICKNESS)} />`
+      )}
+    </g>`;
+  }
+
+  /** The reference-floor controls, inside the Trace template group. */
+  private _renderRefFloorControls(): TemplateResult {
+    const others = (this._config.floors ?? []).filter((f) => f.id !== this._activeFloorId);
+    const ref = this._refFloors.get(this._activeFloorId);
+    const shown = this._refFloor();
+    if (!others.length) {
+      return html`<p class="hint">
+        Add a second floor to show one under the other as a tracing reference.
+      </p>`;
+    }
+    return html`
+      <div class="row">
+        <label title="Another floor's walls, shown faintly under this one to trace over">
+          Floor under
+        </label>
+        <select
+          @change=${(e: Event) => {
+            const floorId = (e.target as HTMLSelectElement).value;
+            this._setRefFloor(
+              floorId ? { floorId, opacity: ref?.opacity ?? REF_FLOOR_OPACITY } : undefined
+            );
+          }}
+        >
+          <option value="" .selected=${!shown}>None</option>
+          ${others.map(
+            (f) => html`<option value=${f.id} .selected=${shown?.id === f.id}>${f.name}</option>`
+          )}
+        </select>
+      </div>
+      ${shown
+        ? html`<div class="row">
+            <label>Opacity</label>
+            <input
+              class="trace-range"
+              type="range"
+              min="0.05"
+              max="1"
+              step="0.05"
+              .value=${String(ref?.opacity ?? REF_FLOOR_OPACITY)}
+              @input=${(e: Event) =>
+                this._setRefFloor({
+                  floorId: shown.id,
+                  opacity: Number((e.target as HTMLInputElement).value),
+                })}
+            />
+          </div>`
+        : nothing}
+    `;
+  }
+
+  /** The template itself, drawn under the grid and everything on the plan. */
+  private _renderTraceLayer(): TemplateResult | typeof nothing {
+    const t = this._trace();
+    if (!t?.visible) return nothing;
+    return svg`<g class="trace" transform=${traceTransform(t)} opacity=${t.opacity}
+                  pointer-events="none">
+      <image href=${t.src} x="0" y="0" width=${t.pw} height=${t.ph}
+             preserveAspectRatio="none" />
+    </g>`;
+  }
+
+  /**
+   * While moving or calibrating the template: a sheet over the whole canvas
+   * that takes the pointer, so a click meant for the template can't select
+   * the wall drawn on top of it — plus the calibration points picked so far.
+   */
+  private _renderTraceOverlay(): TemplateResult | typeof nothing {
+    if (!this._traceMode || !this._trace()) return nothing;
+    const { width, height } = this._config;
+    const r = Math.max(width, height) / 160;
+    const { a, b } = this._traceCalib;
+    const mark = (p: TracePoint, label: string) => svg`
+      <g class="trace-mark">
+        <circle cx=${p.x} cy=${p.y} r=${r} />
+        <line x1=${p.x - r * 2} y1=${p.y} x2=${p.x + r * 2} y2=${p.y} />
+        <line x1=${p.x} y1=${p.y - r * 2} x2=${p.x} y2=${p.y + r * 2} />
+        <text x=${p.x + r * 1.6} y=${p.y - r * 1.6} font-size=${r * 3}>${label}</text>
+      </g>`;
+    return svg`
+      ${a && b
+        ? svg`<line class="trace-measure" x1=${a.x} y1=${a.y} x2=${b.x} y2=${b.y} />`
+        : nothing}
+      ${a ? mark(a, "A") : nothing}
+      ${b ? mark(b, "B") : nothing}
+      <rect class="trace-sheet ${this._traceMode}" x="0" y="0" width=${width} height=${height}
+            @pointerdown=${this._onTraceDown}
+            @pointermove=${this._onTraceMove}
+            @pointerup=${this._onTraceUp}
+            @pointercancel=${this._onTraceUp} />`;
+  }
+
+  private _onTraceDown(ev: PointerEvent): void {
+    // The svg's own handler would start a marquee or a wall under the sheet.
+    ev.stopPropagation();
+    if (ev.button !== 0) return;
+    // One gesture at a time, as on the canvas: keep the original pointer.
+    if (this._traceDrag) return;
+    const t = this._trace();
+    if (!t) return;
+    const p = this._toVirtual(ev, false);
+    if (this._traceMode === "move") {
+      this._traceDrag = { pointerId: ev.pointerId, start: p, x0: t.x, y0: t.y };
+      this._capturePointer(ev);
+      return;
+    }
+    // Calibrate: A, then B, then a third click starts over from a new A.
+    const { a, b, distance } = this._traceCalib;
+    this._traceCalib = a && !b ? { a, b: p, distance } : { a: p, distance };
+  }
+
+  private _onTraceMove(ev: PointerEvent): void {
+    ev.stopPropagation();
+    const d = this._traceDrag;
+    if (!d || ev.pointerId !== d.pointerId) return;
+    if (ev.buttons === 0) {
+      this._traceDrag = null;
+      return;
+    }
+    const p = this._toVirtual(ev, false);
+    this._patchTrace({ x: d.x0 + p.x - d.start.x, y: d.y0 + p.y - d.start.y });
+  }
+
+  private _onTraceUp(ev: PointerEvent): void {
+    ev.stopPropagation();
+    if (this._traceDrag?.pointerId !== ev.pointerId) return;
+    this._traceDrag = null;
+    this._releasePointer(ev);
+  }
+
+  /**
+   * What "units" are, said in the parts the editor draws — the scale a plan is
+   * calibrated to is the same one every door, window and wall is measured in,
+   * so a door clicked on the plan and typed as 60 fits the editor's own door.
+   */
+  private _unitsHint(): string {
+    const opening = this._defaultOpeningLength;
+    const wall = this._defaultWallThickness ?? WALL_THICKNESS;
+    return (
+      `Units are the editor's own measure, the same for every part: a door or window is ` +
+      `${opening}, a wall ${wall} thick, one grid square ${this.grid}. Scale the plan so ` +
+      `its doors measure ${opening} and new doors, windows and walls fit it.`
+    );
+  }
+
+  private _applyTraceCalibration(): void {
+    const t = this._trace();
+    const { a, b, distance } = this._traceCalib;
+    if (!t || !a || !b || !(distance > 0)) return;
+    this._setTrace(calibrateTrace(t, a, b, distance));
+    this._endTraceMode();
+  }
+
+  /** The context bar while the template owns the canvas. */
+  private _renderTraceContext(): TemplateResult {
+    if (this._traceMode === "move") {
+      return html`
+        <span class="ctx-hint">Drag to move the template under the plan.</span>
+        <button class="active" @click=${() => this._endTraceMode()}>Done</button>
+      `;
+    }
+    const { a, b, distance } = this._traceCalib;
+    if (!a || !b) {
+      return html`
+        <span class="ctx-hint">
+          ${a
+            ? "Now click the other end (B)."
+            : `Click one end (A) of a door on the plan — or anything else whose size in units you know. ${this._unitsHint()}`}
+        </span>
+        <button @click=${() => this._endTraceMode()}>Cancel</button>
+      `;
+    }
+    const measured = Math.hypot(b.x - a.x, b.y - a.y);
+    return html`
+      <span class="ctx-hint">A–B measures ${Math.round(measured)} units now. It should be</span>
+      <label class="ctx-field">
+        <input
+          class="num"
+          type="number"
+          min="1"
+          step="1"
+          .value=${String(distance)}
+          title=${this._unitsHint()}
+          @input=${(e: Event) => {
+            this._traceCalib = {
+              ...this._traceCalib,
+              distance: Number((e.target as HTMLInputElement).value) || 0,
+            };
+          }}
+          @keydown=${(e: KeyboardEvent) => {
+            if (e.key === "Enter") this._applyTraceCalibration();
+          }}
+        />
+        units
+      </label>
+      <button class="active" ?disabled=${!(distance > 0)} @click=${this._applyTraceCalibration}>
+        Apply scale
+      </button>
+      <button @click=${() => this._endTraceMode()}>Cancel</button>
+    `;
+  }
+
+  // -------------------------------------------------------------------------
+  // RoomPlan scan import (see roomplan-import.ts)
+  // -------------------------------------------------------------------------
+
+  private async _loadScanFile(file: File): Promise<void> {
+    this._scanError = "";
+    this._scanStatus = "";
+    if (file.size > ROOMPLAN_MAX_FILE_BYTES) {
+      this._scanError = "This file is too large to import (20 MB limit).";
+      return;
+    }
+    try {
+      const parsed = parseRoomPlanJson(await file.text());
+      if (parsed.stories.length > 1) {
+        this._scanFile = { name: file.name, parsed, story: parsed.stories[0].story };
+      } else {
+        this._scanFile = null;
+        this._commitRoomPlanImport(parsed, undefined);
+      }
+    } catch (err) {
+      this._scanFile = null;
+      this._scanError = err instanceof Error ? err.message : String(err);
+    }
+  }
+
+  private _commitRoomPlanImport(parsed: ParsedRoomPlan, story: number | undefined): void {
+    this._scanError = "";
+    try {
+      const result = buildRoomPlanImport(parsed, {
+        canvasWidth: cssNumber(this._config.width, DEFAULT_WIDTH),
+        canvasHeight: cssNumber(this._config.height, DEFAULT_HEIGHT),
+        story,
+      });
+      const floor = this._floor();
+      const replace = this._scanReplace && (floor.walls.length > 0 || floor.openings.length > 0);
+      const walls = replace ? result.walls : [...floor.walls, ...result.walls];
+      const openings = replace ? result.openings : [...floor.openings, ...result.openings];
+      this._selection = [];
+      this._commitFloor({ walls, openings });
+
+      const parts: string[] = [];
+      const plural = (n: number, singular: string) => `${n} ${n === 1 ? singular : `${singular}s`}`;
+      parts.push(plural(result.counts.walls, "wall"));
+      if (result.counts.doors > 0) parts.push(plural(result.counts.doors, "door"));
+      if (result.counts.windows > 0) parts.push(plural(result.counts.windows, "window"));
+      if (result.counts.passages > 0) parts.push(plural(result.counts.passages, "passage"));
+      const curvedNote =
+        result.curvedWalls > 0 ? " Curved walls were imported as straight segments." : "";
+      this._scanStatus = `Imported ${parts.join(", ")} (${result.scale} units/m).${curvedNote}`;
+    } catch (err) {
+      this._scanError = err instanceof Error ? err.message : String(err);
+    }
+  }
+
+  /** The side-panel group: import an Apple RoomPlan JSON file onto the active floor. */
+  private _renderScanImportPanel(): TemplateResult {
+    const floor = this._floor();
+    const hasExisting = floor.walls.length > 0 || floor.openings.length > 0;
+    const picker = html`<input
+      class="scan-file"
+      type="file"
+      accept="application/json,.json"
+      hidden
+      @change=${(e: Event) => {
+        const input = e.target as HTMLInputElement;
+        const file = input.files?.[0];
+        input.value = "";
+        if (file) void this._loadScanFile(file);
+      }}
+    />`;
+    const pick = (e: Event) =>
+      (
+        (e.currentTarget as HTMLElement).parentElement?.querySelector(
+          "input.scan-file"
+        ) as HTMLInputElement | null
+      )?.click();
+    const plural = (n: number, singular: string) => `${n} ${n === 1 ? singular : `${singular}s`}`;
+
+    return html`
+      <p class="hint">
+        Load an Apple RoomPlan JSON export to add editable walls, doors, windows and passages to
+        this floor. Undo reverts the whole import.
+      </p>
+      ${hasExisting
+        ? html`<div class="row">
+            <label
+              title="Replace the active floor's existing walls and openings instead of adding to them"
+            >
+              Replace walls
+            </label>
+            <input
+              class="scan-replace"
+              type="checkbox"
+              .checked=${this._scanReplace}
+              @change=${(e: Event) => {
+                this._scanReplace = (e.target as HTMLInputElement).checked;
+              }}
+            />
+          </div>`
+        : nothing}
+      <div class="row">
+        ${picker}
+        <button class="scan-pick" @click=${pick}>
+          <ha-icon icon="mdi:floor-plan"></ha-icon> Import RoomPlan JSON…
+        </button>
+      </div>
+      ${this._scanFile
+        ? html`
+            <div class="row">
+              <label>File</label>
+              <span class="trace-name" title=${this._scanFile.name}>${this._scanFile.name}</span>
+            </div>
+            <div class="row">
+              <label>Story</label>
+              <select
+                class="scan-story"
+                @change=${(e: Event) => {
+                  const val = (e.target as HTMLSelectElement).value;
+                  if (!this._scanFile) return;
+                  this._scanFile = {
+                    ...this._scanFile,
+                    story: val === "all" ? "all" : Number(val),
+                  };
+                }}
+              >
+                ${this._scanFile.parsed.stories.map((s) => {
+                  const openings = s.doors + s.windows + s.passages;
+                  const summary = openings > 0
+                    ? `${plural(s.walls, "wall")}, ${plural(openings, "opening")}`
+                    : plural(s.walls, "wall");
+                  return html`<option
+                    value=${String(s.story)}
+                    .selected=${this._scanFile?.story === s.story}
+                  >
+                    Story ${s.story} (${summary})
+                  </option>`;
+                })}
+                <option value="all" .selected=${this._scanFile.story === "all"}>
+                  All stories
+                </option>
+              </select>
+            </div>
+            <div class="row trace-actions">
+              <button
+                class="scan-apply active"
+                @click=${() => {
+                  if (!this._scanFile) return;
+                  const story = this._scanFile.story === "all" ? undefined : this._scanFile.story;
+                  this._commitRoomPlanImport(this._scanFile.parsed, story);
+                }}
+              >
+                Import story
+              </button>
+              <button
+                class="scan-cancel"
+                @click=${() => {
+                  this._scanFile = null;
+                }}
+              >
+                Clear
+              </button>
+            </div>
+          `
+        : nothing}
+      ${this._scanStatus ? html`<p class="hint scan-status">${this._scanStatus}</p>` : nothing}
+      ${this._scanError ? html`<p class="hint trace-error">${this._scanError}</p>` : nothing}
+    `;
+  }
+
+  /** The side-panel group: load, place, scale and drop the template. */
+  private _renderTracePanel(): TemplateResult {
+    const t = this._trace();
+    const picker = html`<input
+      class="trace-file"
+      type="file"
+      accept="application/pdf,.pdf,image/*"
+      hidden
+      @change=${(e: Event) => {
+        const input = e.target as HTMLInputElement;
+        const file = input.files?.[0];
+        input.value = "";
+        if (file) void this._loadTrace(file);
+      }}
+    />`;
+    const pick = (e: Event) =>
+      (
+        (e.currentTarget as HTMLElement).parentElement?.querySelector(
+          "input.trace-file"
+        ) as HTMLInputElement | null
+      )?.click();
+    const status = html`${this._traceBusy ? html`<p class="hint">Loading…</p>` : nothing}${this
+      ._traceError
+      ? html`<p class="hint trace-error">${this._traceError}</p>`
+      : nothing}`;
+    if (!t) {
+      return html`
+        <p class="hint">
+          Lay a PDF or image of an existing plan under the canvas and draw your walls over
+          it. Editor only — it is never saved and the card never shows it.
+        </p>
+        <div class="row">
+          ${picker}
+          <button ?disabled=${this._traceBusy} @click=${pick}>
+            <ha-icon icon="mdi:file-upload-outline"></ha-icon> Load PDF or image…
+          </button>
+        </div>
+        ${status} ${this._renderRefFloorControls()}
+      `;
+    }
+    const num = (
+      label: string,
+      value: number,
+      set: (v: number) => void,
+      opts: { title?: string; step?: string; min?: string } = {}
+    ) => html`
+      <div class="row">
+        <label title=${opts.title ?? nothing}>${label}</label>
+        <input
+          type="number"
+          step=${opts.step ?? "any"}
+          min=${opts.min ?? nothing}
+          title=${opts.title ?? nothing}
+          .value=${String(Math.round(value * 100) / 100)}
+          @change=${(e: Event) => {
+            const v = Number((e.target as HTMLInputElement).value);
+            if (Number.isFinite(v)) set(v);
+          }}
+        />
+      </div>
+    `;
+    return html`
+      <div class="row">
+        <label>File</label>
+        <span class="trace-name" title=${t.name}>${t.name}</span>
+      </div>
+      ${t.pages && t.pages > 1
+        ? html`<div class="row">
+            <label>Page</label>
+            <select
+              ?disabled=${this._traceBusy}
+              @change=${(e: Event) =>
+                void this._setTracePage(Number((e.target as HTMLSelectElement).value))}
+            >
+              ${Array.from(
+                { length: t.pages },
+                (_, i) =>
+                  html`<option value=${i + 1} .selected=${i + 1 === t.page}>
+                    ${i + 1} of ${t.pages}
+                  </option>`
+              )}
+            </select>
+          </div>`
+        : nothing}
+      <div class="row">
+        <label>Show</label>
+        <input
+          type="checkbox"
+          .checked=${t.visible}
+          @change=${(e: Event) =>
+            this._patchTrace({ visible: (e.target as HTMLInputElement).checked })}
+        />
+      </div>
+      <div class="row">
+        <label>Opacity</label>
+        <input
+          class="trace-range"
+          type="range"
+          min="0.05"
+          max="1"
+          step="0.05"
+          .value=${String(t.opacity)}
+          @input=${(e: Event) =>
+            this._patchTrace({ opacity: Number((e.target as HTMLInputElement).value) })}
+        />
+      </div>
+      <div class="row trace-actions">
+        <label>Scale</label>
+        <button
+          class=${this._traceMode === "calibrate" ? "active" : ""}
+          aria-pressed=${this._traceMode === "calibrate"}
+          title="Click both ends of something on the plan, then type how many units it should be"
+          @click=${() => this._startTraceMode("calibrate")}
+        >
+          <ha-icon icon="mdi:ruler"></ha-icon> Set by 2 points
+        </button>
+      </div>
+      <p class="hint">${this._unitsHint()}</p>
+      ${num(
+        "Width",
+        traceSize(t).w,
+        (v) => {
+          if (v > 0) this._setTrace(resizeTraceWidth(t, v));
+        },
+        {
+          title: "The template's width on the canvas, in units (keeps its proportions)",
+          min: "1",
+        }
+      )}
+      <div class="row trace-actions">
+        <label>Position</label>
+        <button
+          class=${this._traceMode === "move" ? "active" : ""}
+          aria-pressed=${this._traceMode === "move"}
+          title="Drag the template on the canvas"
+          @click=${() => this._startTraceMode("move")}
+        >
+          <ha-icon icon="mdi:cursor-move"></ha-icon> Move
+        </button>
+        <button
+          title="Fit the whole template inside the canvas again"
+          @click=${() =>
+            this._patchTrace({
+              ...fitTrace(t.pw, t.ph, this._config.width, this._config.height),
+              rotation: 0,
+            })}
+        >
+          Fit
+        </button>
+      </div>
+      ${num("X", t.x, (x) => this._patchTrace({ x }))}
+      ${num("Y", t.y, (y) => this._patchTrace({ y }))}
+      ${num("Rotation", t.rotation, (rotation) => this._patchTrace({ rotation }), {
+        title: "Degrees clockwise, about the template's centre",
+        step: "0.5",
+      })}
+      <div class="row">
+        ${picker}
+        <button ?disabled=${this._traceBusy} @click=${pick}>Replace…</button>
+        <button
+          title="Remove the template — it is not part of the plan, so nothing else changes"
+          @click=${() => {
+            this._endTraceMode();
+            this._setTrace(undefined);
+          }}
+        >
+          <ha-icon icon="mdi:delete-outline"></ha-icon> Remove
+        </button>
+      </div>
+      ${status} ${this._renderRefFloorControls()}
+      <p class="hint">Editor only — never saved, never shown on the card.</p>
+    `;
+  }
+
   private _isSel(kind: string, id: string): boolean {
     return this._selection.some((s) => s.kind === kind && s.id === id);
   }
@@ -2738,12 +5376,82 @@ export class FloorplanCardEditor extends LitElement {
    * current selection. This keeps contextual controls (which come and go) out
    * of the always-present top row.
    */
+  /**
+   * The plan check's markers (issue #403): one ring per finding, the one the
+   * notice is showing drawn stronger, with a dashed line to where its fix
+   * moves the wall end. Inert, so drawing and picking work through them.
+   */
+  private _renderWallCheckMarks(findings: readonly WallFinding[], current: number): TemplateResult {
+    return svg`<g class="wall-check" aria-hidden="true">
+      ${findings.map((f, i) => svg`<g class="wall-check-mark ${i === current ? "current" : ""}">
+        ${f.kind === "duplicate" ? nothing
+          : svg`<line class="wall-check-fix" x1=${f.point.x} y1=${f.point.y} x2=${f.to.x} y2=${f.to.y} />`}
+        <circle cx=${f.point.x} cy=${f.point.y} r="11" />
+      </g>`)}
+    </g>`;
+  }
+
+  /**
+   * The plan check's notice (issue #403), between the canvas and the context
+   * bar. Rendered only when the active floor has something to flag, so a plan
+   * without findings looks exactly as it did before the check existed.
+   */
+  private _renderWallCheck(findings: readonly WallFinding[], current: number): TemplateResult | typeof nothing {
+    const f = findings[current];
+    if (!f) return nothing;
+    const n = findings.length;
+    const units = (v: number) => {
+      const r = Math.round(v * 10) / 10;
+      return `${r} unit${r === 1 ? "" : "s"}`;
+    };
+    const message = f.kind === "near-miss"
+      ? `A wall end stops ${units(f.gap)} short of the next wall.`
+      : f.kind === "duplicate"
+        ? "A wall is drawn on top of another wall."
+        : `Two walls overlap by ${units(f.length)}.`;
+    const action = f.kind === "near-miss" ? "Join" : f.kind === "duplicate" ? "Remove duplicate" : "Trim overlap";
+    const detail = f.kind === "near-miss"
+      ? "Moves the end onto the other wall."
+      : f.kind === "duplicate" ? "Deletes the copy and keeps the other wall." : "Shortens one wall so the two just meet.";
+    const wall = this._floor().walls[f.wallIndex];
+    const locked = !!wall?.locked;
+    const step = (by: number) => () => { this._wallCheckIndex = (current + by + n) % n; };
+    return html`<div class="wall-check-bar" role="status">
+      <ha-icon icon="mdi:wall" aria-hidden="true"></ha-icon>
+      <span class="wall-check-text">${message}</span>
+      ${n > 1
+        ? html`<span class="wall-check-nav">
+            <button class="wall-check-step" aria-label="Previous plan check" title="Previous" @click=${step(-1)}>
+              <ha-icon icon="mdi:chevron-left"></ha-icon></button>
+            <span class="wall-check-count">${current + 1} of ${n}</span>
+            <button class="wall-check-step" aria-label="Next plan check" title="Next" @click=${step(1)}>
+              <ha-icon icon="mdi:chevron-right"></ha-icon></button>
+          </span>`
+        : nothing}
+      <button class="wall-check-apply" ?disabled=${locked}
+        title=${locked ? "The wall is locked. Unlock it to fix this." : detail}
+        @click=${() => this._applyWallFinding(f)}>${action}</button>
+    </div>`;
+  }
+
+  /** One plan-check fix, as one undoable edit. */
+  private _applyWallFinding(finding: WallFinding): void {
+    const walls = applyWallFix(this._floor().walls, finding);
+    this._commitFloor({ walls });
+    if (finding.kind === "duplicate" && !walls.some((w) => w.id === finding.wallId)) {
+      this._selection = this._selection.filter((s) => !(s.kind === "wall" && s.id === finding.wallId));
+    }
+  }
+
   private _renderContextBar(): TemplateResult {
     const t = this._tool;
     let label: string;
     let body: TemplateResult;
 
-    if (t === "wall") {
+    if (this._traceMode) {
+      label = "Trace";
+      body = this._renderTraceContext();
+    } else if (t === "wall") {
       label = "Wall";
       body = html`
         <button
@@ -2756,18 +5464,36 @@ export class FloorplanCardEditor extends LitElement {
         >
           straighten
         </button>
-        <span class="ctx-hint">Drag to draw. Endpoints snap to nearby corners to close rooms.</span>
+        <label class="ctx-field">
+          Thickness
+          <input
+            class="num"
+            type="number"
+            min="2"
+            max=${MAX_SKIN_WALL_WIDTH}
+            step="1"
+            .value=${String(this._defaultWallThickness ?? WALL_THICKNESS)}
+            title="Thickness of the next walls you draw; kept until you change it"
+            @change=${(e: Event) => {
+              const input = e.target as HTMLInputElement;
+              // Empty/invalid input is NaN, so it keeps the last thickness.
+              this._setDefaultWallThickness(input.valueAsNumber);
+              input.value = String(this._defaultWallThickness ?? WALL_THICKNESS);
+            }}
+          />
+        </label>
+        <span class="ctx-hint">Thickness stays active until you change it, including changes made on a selected wall. Remembered in this browser across plans.</span>
       `;
     } else if (t === "tracker") {
       label = "Tracker";
       body = html`
         <span class="ctx-hint"
           >Drag on the canvas to draw the tracked area; bind one or two
-          distance sensors in the Element editor.</span
+          distance sensors in its properties.</span
         >
       `;
     } else if (t === "area") {
-      label = "Area";
+      label = "Room";
       const n = this._draftArea?.points.length ?? 0;
       body = html`
         <span class="ctx-hint">
@@ -2778,8 +5504,68 @@ export class FloorplanCardEditor extends LitElement {
               : `${n} points placed — click the first point to close the room, or keep adding.`}
         </span>
       `;
-    } else if (t === "door" || t === "window") {
-      label = t === "door" ? "Door" : "Window";
+    } else if (t === "roof") {
+      label = "Roof";
+      const n = this._draftArea?.points.length ?? 0;
+      body = html`
+        <span class="ctx-hint">
+          ${n === 0
+            ? "Drag a rectangle or click corners to draw a roof footprint."
+            : n < 3
+              ? `${n} point${n === 1 ? "" : "s"} placed — click to add more (3+ to close).`
+              : `${n} points placed — click the first point to close the roof, or keep adding.`}
+        </span>
+      `;
+    } else if (t === "skylight") {
+      label = "Skylight";
+      // Two sizes, for the one opening that has two. Same reasoning as the
+      // single Length below — a roof light you have to place and then resize
+      // twice is one you place in the wrong spot — and the hint is different
+      // because the gesture is: there is no wall to aim at.
+      const size = (
+        name: string,
+        value: number,
+        title: string,
+        set: (v: number) => void
+      ) => html`
+        <label class="ctx-field">
+          ${name}
+          <input
+            class="num"
+            type="number"
+            min="1"
+            .value=${String(value)}
+            title=${title}
+            @change=${(e: Event) => {
+              set(Math.max(1, Number((e.target as HTMLInputElement).value) || value));
+            }}
+          />
+        </label>
+      `;
+      body = html`
+        ${size(
+          "Length",
+          this._defaultSkylightLength,
+          "Default long side applied to the next skylight you place",
+          (v) => {
+            this._defaultSkylightLength = v;
+          }
+        )}
+        ${size(
+          "Width",
+          this._defaultSkylightWidth,
+          "Default short side applied to the next skylight you place",
+          (v) => {
+            this._defaultSkylightWidth = v;
+          }
+        )}
+        <span class="ctx-hint"
+          >Click anywhere inside a room to drop a roof window — it sits in the
+          ceiling, so it snaps to no wall.</span
+        >
+      `;
+    } else if (t === "door" || t === "passage" || t === "window") {
+      label = TOOL_META[t].label;
       // Length input here so the user can size openings BEFORE placing them
       // (every new opening defaults to this; previously it was hardcoded).
       body = html`
@@ -2799,7 +5585,11 @@ export class FloorplanCardEditor extends LitElement {
             }}
           />
         </label>
-        <span class="ctx-hint">Click on a wall to drop a ${t}; it snaps onto the wall.</span>
+        <span class="ctx-hint ${this._openingMiss === t ? "miss" : ""}" role="status"
+          >${this._openingMiss === t
+            ? `No wall within reach there — click on a wall to drop a ${t}.`
+            : `Click on a wall to drop a ${t}; it snaps onto the wall.`}</span
+        >
       `;
     } else {
       // Tool hints only — the per-element editor AND its actions (duplicate /
@@ -2813,8 +5603,8 @@ export class FloorplanCardEditor extends LitElement {
               >Click an element to select it, or drag a box to select several.</span
             >`
           : html`
-              <span class="ctx-count">${n} selected</span>
-              <span class="ctx-hint">Properties and actions are in the Element section below.</span>
+              <span class="ctx-count">${n === 1 ? this._selectionSummary(this._selection[0]) : `${n} selected`}</span>
+              <button class="inspector-jump" @click=${() => this._jumpToInspector()}>Edit properties <span aria-hidden="true">→</span></button>
             `;
     }
 
@@ -2836,37 +5626,15 @@ export class FloorplanCardEditor extends LitElement {
   private _renderSnapControl(): TemplateResult {
     const mode = this._snapMode;
     const customPercent = snapToGridPercent(this._config.snap as number, this.grid);
-    const opts: { id: "grid" | "off" | "custom"; label: string }[] = [
-      { id: "grid", label: "On" },
-      { id: "off", label: "Off" },
-      { id: "custom", label: "Custom" },
-    ];
-    const hint =
-      mode === "grid"
-        ? `Snapping to the ${this.grid}-unit grid.`
-        : mode === "off"
-          ? "No snapping — free placement."
-          : `Snap = ${customPercent}% of grid (${this._resolvedSnap} units).`;
     return html`
-      <span class="ctx-field-label">Snap</span>
-      <div class="seg" role="group" aria-label="Snap mode">
-        ${opts.map(
-          (o) => html`
-            <button
-              class=${mode === o.id ? "active" : ""}
-              aria-pressed=${mode === o.id}
-              title=${o.id === "grid"
-                ? "Snap to the grid"
-                : o.id === "off"
-                  ? "Free placement"
-                  : "Custom step (% of grid)"}
-              @click=${() => this._setSnapMode(o.id)}
-            >
-              ${o.label}
-            </button>
-          `
-        )}
-      </div>
+      <label class="snap-control">Snap
+        <select aria-label="Snapping" aria-describedby="snap-hint" .value=${mode}
+          @change=${(event: Event) => this._setSnapMode((event.target as HTMLSelectElement).value as "grid" | "off" | "custom")}>
+          <option value="grid">Grid</option>
+          <option value="off">Off</option>
+          <option value="custom">Custom</option>
+        </select>
+      </label>
       ${mode === "custom"
         ? html`<input
               class="num"
@@ -2875,6 +5643,8 @@ export class FloorplanCardEditor extends LitElement {
               step="5"
               .value=${String(customPercent)}
               title="Custom snap step, as a percentage of the grid"
+              aria-label="Custom snap percentage"
+              aria-describedby="snap-hint"
               @change=${(e: Event) => {
                 const pct = Math.max(
                   1,
@@ -2884,7 +5654,10 @@ export class FloorplanCardEditor extends LitElement {
               }}
             /><span class="ctx-field-label">%</span>`
         : nothing}
-      <span class="ctx-hint">${hint}</span>
+      <span class="ctx-hint snap-hint" id="snap-hint">${mode === "grid"
+        ? `Snapping to the ${this.grid}-unit grid.`
+        : mode === "off" ? "Snapping is off."
+        : `Snap = ${customPercent}% of grid (${this._resolvedSnap} units).`}</span>
     `;
   }
 
@@ -2892,12 +5665,85 @@ export class FloorplanCardEditor extends LitElement {
     if (!this._config) return html`${nothing}`;
     const c = this._config;
     const floor = this._floor();
+    // The canvas follows HA's light/dark mode too, so what you trace over is
+    // what the card will show (issue #366).
+    const bgImage = floorImage(floor, hassDarkMode(this.hass));
+    // Refilled by _renderItemOverlay: what the auto labels on show say.
+    this._autoLabelSig = [];
     const floors = c.floors ?? [];
+    const generatedWallSegments = this._roomWallSegments(floor);
+    const blockingWallSegments = wallsThatBlock([...floor.walls, ...generatedWallSegments]);
+    const sideWallLookup = new Map<string, { area: Area; side: RectAreaSide; segmentIndex: number }>();
+    for (const area of floor.areas ?? []) {
+      for (const side of RECT_AREA_SIDES) {
+        const raw = area.sideWalls?.[side];
+        const segments = rectAreaSideWallSegments(raw);
+        if (!segments.length) continue;
+        const baseId = rectAreaWallId(area.id, side);
+        const generated = rectAreaSideWalls(area.id, area.points, { [side]: raw });
+        for (const wall of generated) {
+          // `rectAreaSideWalls` keeps the bare id only for a single full-edge
+          // piece; a full wall on a side spanning several edges (an L-shape's)
+          // comes out as `-0-0`, `-0-1`, so accept every form it can emit.
+          const segmentIndex = segments.findIndex((_, index) => {
+            if (index === 0 && wall.id === baseId) return true;
+            const segmentId = `${baseId}-${index}`;
+            return wall.id === segmentId || wall.id.startsWith(`${segmentId}-`);
+          });
+          if (segmentIndex >= 0) sideWallLookup.set(wall.id, { area, side, segmentIndex });
+        }
+      }
+    }
+    const sideWallEdgeIndexFor = (area: Area, side: RectAreaSide, wall: Wall): number => {
+      const points = area.points;
+      const matches = (edgeIndex: number): boolean => {
+        const a = points[edgeIndex];
+        const b = points[(edgeIndex + 1) % points.length];
+        if (!a || !b) return false;
+        if (side === "top" || side === "bottom") {
+          if (Math.abs(a.y - b.y) > RECT_AREA_EPSILON) return false;
+          if (Math.abs(a.y - wall.y1) > RECT_AREA_EPSILON || Math.abs(a.y - wall.y2) > RECT_AREA_EPSILON) return false;
+          const edgeStart = Math.min(a.x, b.x);
+          const edgeEnd = Math.max(a.x, b.x);
+          const wallStart = Math.min(wall.x1, wall.x2);
+          const wallEnd = Math.max(wall.x1, wall.x2);
+          return wallStart >= edgeStart - RECT_AREA_EPSILON && wallEnd <= edgeEnd + RECT_AREA_EPSILON;
+        }
+        if (Math.abs(a.x - b.x) > RECT_AREA_EPSILON) return false;
+        if (Math.abs(a.x - wall.x1) > RECT_AREA_EPSILON || Math.abs(a.x - wall.x2) > RECT_AREA_EPSILON) return false;
+        const edgeStart = Math.min(a.y, b.y);
+        const edgeEnd = Math.max(a.y, b.y);
+        const wallStart = Math.min(wall.y1, wall.y2);
+        const wallEnd = Math.max(wall.y1, wall.y2);
+        return wallStart >= edgeStart - RECT_AREA_EPSILON && wallEnd <= edgeEnd + RECT_AREA_EPSILON;
+      };
+
+      const direct = points.findIndex((_, i) => matches(i));
+      if (direct >= 0) return direct;
+
+      const bySide = points.findIndex((_, i) => this._rectAreaEdgeSide(area, i) === side);
+      if (bySide >= 0) return bySide;
+
+      return RECT_AREA_SIDES.indexOf(side);
+    };
+    const sideWallInfoFor = (wall: Wall) => {
+      const exact = sideWallLookup.get(wall.id);
+      if (exact) {
+        const resolved = { ...exact, edgeIndex: sideWallEdgeIndexFor(exact.area, exact.side, wall) };
+        editorDebug("sideWallInfoFor:exact", { wallId: wall.id, info: resolved });
+        return resolved;
+      }
+      editorDebug("sideWallInfoFor:miss", { wallId: wall.id, sideWallLookup: Array.from(sideWallLookup.entries()) });
+      return undefined;
+    };
     // How the card will size this plan's badges and labels. The canvas honours
     // it so the editor previews the drawing rather than a version of it with
     // fixed-size furniture on top (issue #192): set a badge to 34 on a plan
     // 1200 wide and the number you see here is the one the card renders.
     const overlay = normalizeOverlayScale(c.overlayScale);
+    // And the width it stops shrinking below, which the card applies to the
+    // same unit — so a narrow editor canvas previews what a narrow card draws.
+    const overlayMinW = overlay === "plan" ? normalizeOverlayMinWidth(c.overlayMinWidth) : undefined;
     // Which room, if any, is currently narrowing the selected element's
     // entity picker — animated on the canvas so the scoping is never a
     // mystery (see _scopingAreaId).
@@ -2905,14 +5751,21 @@ export class FloorplanCardEditor extends LitElement {
     // Dead spaces (issue #88) — derived from the walls and openings, so they
     // follow every edit without anything being stored.
     const deadSpaceRings = c.showDeadSpaces
-      ? deadSpacesCached(floor.walls, floor.openings)
+      ? deadSpacesCached(blockingWallSegments, floor.openings)
       : [];
+    // Automatic room tints, as the card draws them — the editor previews the
+    // resting look, so a room picks up its tint the moment it is drawn.
+    const roomTints = roomTintPaints(
+      floor.areas ?? [],
+      roomTintsOf(c),
+      roomTintScheme(this.hass, c.skin)
+    );
     // Walls as light meets them (issue #143), same as the card — so dropping a
     // door into a wall spills the pool through it while you are still drawing.
     // Skipped entirely on a floor with no cast light, which is most of them:
     // this sits on the path of every keystroke and drag in the editor.
     const lightWalls = floor.items.some((it) => it.glow)
-      ? wallsLightPassesThrough(floor.walls, floor.openings, (o) => {
+      ? wallsLightPassesThrough(blockingWallSegments, floor.openings, (o) => {
           const amt = (id?: string) =>
             resolveOpeningAmount(o, id ? this.hass?.states[id] : undefined);
           // Same reading as the card, second leaf included (issue #145),
@@ -2930,7 +5783,11 @@ export class FloorplanCardEditor extends LitElement {
             o.shutterEntity ? shutterAmount(this.hass?.states[o.shutterEntity], o.shutterInvert) : undefined
           );
         })
-      : floor.walls;
+      : blockingWallSegments;
+    // The plan check (issue #403). Held back while a wall is being drawn or
+    // dragged: an end passing close to another wall on its way is no finding.
+    const wallFindings = this.localDevicesOnly || this._drag || this._draft ? [] : wallFindingsCached(floor.walls);
+    const wallCheckCurrent = Math.min(this._wallCheckIndex, Math.max(0, wallFindings.length - 1));
     const floorEmpty =
       !floor.walls.length &&
       !floor.openings.length &&
@@ -2941,7 +5798,7 @@ export class FloorplanCardEditor extends LitElement {
       !(floor.areas ?? []).length;
     return html`
       <div
-        class="editor ${this._fullscreen ? "fullscreen" : ""}"
+        class="editor ${this._fullscreen ? "fullscreen" : ""} ${this._mobileInspector ? "show-inspector" : ""} ${this._previewCollapsed ? "preview-collapsed" : ""} ${this._keyboardOpen ? "keyboard-open" : ""}"
         popover=${this._fullscreen ? "manual" : nothing}
         @pointerdown=${this._onEditorPointerDown}
       >
@@ -2957,109 +5814,33 @@ export class FloorplanCardEditor extends LitElement {
             ></div>`
           : nothing}
         <div class="toolbar">
-          <!-- Tools — modes; exactly one is active at a time -->
-          <div class="seg" role="group" aria-label="Tool">
-            ${(["select", "wall", "door", "window", "tracker", "area"] as Tool[]).map(
-              (t) => html`
-                <button
-                  class=${this._tool === t ? "active" : ""}
-                  aria-pressed=${this._tool === t}
-                  title=${TOOL_META[t].label}
-                  @click=${() => {
-                    this._tool = t;
-                    this._draft = null;
-                    this._draftTracker = null;
-                    this._draftArea = null;
-                    this._areaHover = null;
-                  }}
-                >
-                  <ha-icon icon=${TOOL_META[t].icon}></ha-icon>${TOOL_META[t].label}
-                </button>`
-            )}
+          <div class="editor-brand">
+            <ha-icon icon="mdi:floor-plan"></ha-icon>
+            <strong>${c.title || "Untitled plan"}</strong>
+            <button class="project-settings" aria-label="Project settings" title="Project settings"
+              @click=${() => this._jumpToInspector(true)}><ha-icon icon="mdi:cog-outline"></ha-icon></button>
+          </div>
+          <!-- History -->
+          <div class="group history">
+            <button aria-label="Undo" title="Undo (Ctrl/Cmd+Z)" ?disabled=${!this._history.length} @click=${this._undo}>
+              <ha-icon icon="mdi:undo"></ha-icon>
+            </button>
+            <button aria-label="Redo" title="Redo (Ctrl/Cmd+Shift+Z)" ?disabled=${!this._future.length} @click=${this._redo}>
+              <ha-icon icon="mdi:redo"></ha-icon>
+            </button>
           </div>
 
-          <span class="divider"></span>
-
-          <!-- Expand: break out of HA's narrow config dialog into a full-screen
-               workspace. Kept next to the tools so it's reachable even when the
-               toolbar wraps at dialog width. -->
-          <button
-            class=${this._fullscreen ? "active expand-toggle" : "expand-toggle"}
-            aria-pressed=${this._fullscreen}
-            title=${this._fullscreen ? "Exit full screen (Esc)" : "Edit full screen — more room for the canvas"}
-            @click=${() => this._toggleFullscreen()}
-          >
-            <ha-icon icon=${this._fullscreen ? "mdi:fullscreen-exit" : "mdi:fullscreen"}></ha-icon>
-            ${this._fullscreen ? "Exit" : "Expand"}
-          </button>
-
-          <!-- Apply: save the plan to the dashboard and keep editing (issue
-               #198). HA's own Save closes the dialog, and the preview beside
-               the editor is too small to judge where an icon really lands, so
-               checking one nudge cost a save, a close, a look, then reopening
-               and re-expanding the editor. Next to Expand because that is
-               where the need bites hardest: the fullscreen workspace covers
-               HA's footer, Save included. -->
-          <button
-            class="apply-btn"
-            ?disabled=${this._applyState === "saving"}
-            title="Save to the dashboard without closing the editor — the card behind updates"
-            @click=${this._apply}
-          >
-            <ha-icon
-              icon=${this._applyState === "saved" ? "mdi:check" : "mdi:content-save-outline"}
-            ></ha-icon>
-            ${this._applyState === "saved"
-              ? "Saved"
-              : this._applyState === "saving"
-                ? "Saving…"
-                : "Apply"}
-          </button>
-          ${this._applyError ? html`<span class="apply-error">${this._applyError}</span>` : nothing}
-
-          <!-- Labels: declutter a dense plan while editing (issue #52). -->
-          <button
-            class="icon-btn"
-            aria-pressed=${this._hideLabels}
-            title=${this._hideLabels
-              ? "Show element labels on the canvas"
-              : "Hide element labels — easier to aim on a dense plan"}
-            @click=${() => {
-              this._hideLabels = !this._hideLabels;
-            }}
-          >
-            <ha-icon
-              icon=${this._hideLabels ? "mdi:label-off-outline" : "mdi:label-outline"}
-            ></ha-icon>
-            Labels
-          </button>
-
-          <!-- Layers: per-kind show/hide + lock (Marco's fork) — the same
-               "dense plan is hard to aim at" problem as Labels and the
-               click-cycling picker (issue #52), but for a whole kind of
-               element at once instead of one label or one click. -->
-          <span class="pop-wrap">
-            <button
-              class="icon-btn"
-              aria-haspopup="true"
-              aria-expanded=${this._layersOpen}
-              title="Show/hide or lock each kind of element"
-              @click=${() => {
-                this._layersOpen = !this._layersOpen;
-                this._addMenuOpen = false;
-                this._floorMenuOpen = false;
-              }}
-            >
-              <ha-icon icon="mdi:layers-outline"></ha-icon>
-              Layers
-            </button>
-            ${this._layersOpen ? this._renderLayersMenu() : nothing}
-          </span>
-
-          <span class="divider"></span>
+          <label class="tool-compact">
+            <ha-icon icon=${TOOL_META[this._tool].icon}></ha-icon>
+            <select aria-label="Drawing tool" .value=${this._tool}
+              @change=${(event: Event) => this._chooseTool((event.target as HTMLSelectElement).value as Tool)}>
+              ${(this.localDevicesOnly ? ["select"] as const : TOOLS).map((tool) =>
+                html`<option value=${tool}>${TOOL_META[tool].label}</option>`)}
+            </select>
+          </label>
 
           <!-- Insert — one popover for everything droppable on the floor -->
-          <span class="pop-wrap">
+          <span class="pop-wrap insert-menu">
             <button
               aria-haspopup="true"
               aria-expanded=${this._addMenuOpen}
@@ -3073,30 +5854,76 @@ export class FloorplanCardEditor extends LitElement {
             ${this._addMenuOpen ? this._renderAddMenu() : nothing}
           </span>
 
-          <span class="spacer"></span>
 
-          <!-- History -->
-          <div class="group">
-            <button aria-label="Undo" title="Undo (Ctrl/Cmd+Z)" ?disabled=${!this._history.length} @click=${this._undo}>
-              <ha-icon icon="mdi:undo"></ha-icon>
-            </button>
-            <button aria-label="Redo" title="Redo (Ctrl/Cmd+Shift+Z)" ?disabled=${!this._future.length} @click=${this._redo}>
-              <ha-icon icon="mdi:redo"></ha-icon>
-            </button>
-          </div>
+          <!-- Expand: break out of HA's narrow config dialog into a full-screen
+               workspace. Kept next to the tools so it's reachable even when the
+               toolbar wraps at dialog width. -->
+          <button
+            class=${this._fullscreen ? "active expand-toggle" : "expand-toggle"}
+            aria-pressed=${this._fullscreen}
+            aria-label=${this._fullscreen ? "Exit full screen" : "Expand"}
+            title=${this._fullscreen ? "Exit full screen (Esc)" : "Edit full screen — more room for the canvas"}
+            @click=${() => this._toggleFullscreen()}
+          >
+            <ha-icon icon=${this._fullscreen ? "mdi:fullscreen-exit" : "mdi:fullscreen"}></ha-icon>
+            <span class="expand-label">${this._fullscreen ? "Exit" : "Expand"}</span>
+          </button>
 
-          <span class="divider"></span>
+          <!-- Apply: save the plan to the dashboard and keep editing (issue
+               #198). HA's own Save closes the dialog, and the preview beside
+               the editor is too small to judge where an icon really lands, so
+               checking one nudge cost a save, a close, a look, then reopening
+               and re-expanding the editor. Next to Expand because that is
+               where the need bites hardest: the fullscreen workspace covers
+               HA's footer, Save included. -->
+          <button
+            class="apply-btn"
+            ?disabled=${this._applyState === "saving" || this._cardIsNew}
+            title=${this._cardIsNew
+              ? APPLY_NEW_CARD
+              : "Save to the dashboard without closing the editor — the card behind updates"}
+            @click=${this._apply}
+          >
+            <ha-icon
+              icon=${this._applyState === "saved" ? "mdi:check" : "mdi:content-save-outline"}
+            ></ha-icon>
+            ${this._applyState === "saved"
+              ? "Saved"
+              : this._applyState === "saving"
+                ? "Saving…"
+                : "Apply"}
+          </button>
+          ${this._applyError ? html`<span class="apply-error">${this._applyError}</span>` : nothing}
 
+        </div>
+
+        <div class="workspace">
+          <!-- Tools — modes; exactly one is active at a time -->
+          <nav class="tool-rail" aria-label="Drawing tools">
+            ${(this.localDevicesOnly ? ["select"] as const : TOOLS).map(
+              (t) => html`
+                <button
+                  class=${this._tool === t ? "active" : ""}
+                  aria-pressed=${this._tool === t}
+                  title=${TOOL_META[t].label}
+                  @click=${() => this._chooseTool(t)}
+                >
+                  <ha-icon icon=${TOOL_META[t].icon}></ha-icon><span>${TOOL_META[t].label}</span>
+                </button>`
+            )}
+          </nav>
+        <div class="canvas-column">
+          <div class="canvas-heading">
           <!-- Floor — switch + add inline; rename/delete behind the gear -->
           <span class="floors pop-wrap">
-            <label>floor</label>
-            <select
+            <ha-icon icon="mdi:layers-outline"></ha-icon><label for="editing-floor">Floor</label>
+            <select id="editing-floor" aria-label="Editing floor"
               @change=${(e: Event) => {
                 this._switchFloor((e.target as HTMLSelectElement).value);
                 // Hand focus back to the canvas: while the <select> keeps it,
                 // isTypingPath swallows every shortcut — most visibly Ctrl+V
                 // after a cross-floor copy (issue #37).
-                this._canvasWrap?.focus();
+                this._canvasWrap?.focus({ preventScroll: true });
               }}
             >
               ${floors.map(
@@ -3105,6 +5932,7 @@ export class FloorplanCardEditor extends LitElement {
               )}
             </select>
             <button
+              ?hidden=${this.localDevicesOnly}
               aria-label="Add floor"
               title="Add a floor (copies the current walls)"
               @click=${this._addFloor}
@@ -3112,6 +5940,7 @@ export class FloorplanCardEditor extends LitElement {
               +
             </button>
             <button
+              ?hidden=${this.localDevicesOnly}
               aria-label="Floor settings"
               title="Rename or delete this floor"
               aria-haspopup="true"
@@ -3209,6 +6038,76 @@ export class FloorplanCardEditor extends LitElement {
                         })}
                     />
                   </div>
+                  <!-- Floor Summary Settings (issue #234) -->
+                  ${(() => {
+                    const summaryEnabled = floor
+                      ? floorSummaryShown(floor, this._config.floorSummary)
+                      : false;
+                    return html`
+                      <div class="pop-row" style="margin-top: 6px;">
+                        <label>Summary enabled</label>
+                        <input
+                          type="checkbox"
+                          title="Show aggregate summary on switcher button"
+                          .checked=${summaryEnabled}
+                          @change=${(e: Event) =>
+                            this._commitFloor({
+                              summary: {
+                                ...floor?.summary,
+                                enabled: (e.target as HTMLInputElement).checked,
+                              },
+                            })}
+                        />
+                      </div>
+                      ${summaryEnabled
+                        ? html`
+                            <div class="pop-row">
+                              <label>Temp helper</label>
+                              ${this._renderEntityPicker(
+                                floor?.summary?.temperatureEntity ?? "",
+                                (entity) =>
+                                  this._commitFloor({
+                                    summary: {
+                                      ...floor?.summary,
+                                      temperatureEntity: entity || undefined,
+                                    },
+                                  }),
+                                ["sensor", "climate"]
+                              )}
+                            </div>
+                            <div class="pop-row">
+                              <label>Humidity helper</label>
+                              ${this._renderEntityPicker(
+                                floor?.summary?.humidityEntity ?? "",
+                                (entity) =>
+                                  this._commitFloor({
+                                    summary: {
+                                      ...floor?.summary,
+                                      humidityEntity: entity || undefined,
+                                    },
+                                  }),
+                                ["sensor", "climate"]
+                              )}
+                            </div>
+                            <div class="pop-row">
+                              <label>Presence helper</label>
+                              ${this._renderEntityPicker(
+                                floor?.summary?.presenceEntity ?? "",
+                                (entity) =>
+                                  this._commitFloor({
+                                    summary: {
+                                      ...floor?.summary,
+                                      presenceEntity: entity || undefined,
+                                    },
+                                  }),
+                                ["binary_sensor", "input_boolean", "person", "device_tracker"]
+                              )}
+                            </div>
+                          `
+                        : nothing}
+                    `;
+                  })()}
+
                   <button
                     class="danger pop-action"
                     ?disabled=${floors.length <= 1}
@@ -3222,11 +6121,69 @@ export class FloorplanCardEditor extends LitElement {
                 </div>`
               : nothing}
           </span>
-        </div>
+            <span class="spacer"></span>
+          <!-- Labels: declutter a dense plan while editing (issue #52). -->
+          <button
+            class="icon-btn"
+            aria-pressed=${this._hideLabels}
+            title=${this._hideLabels
+              ? "Show element labels on the canvas"
+              : "Hide element labels — easier to aim on a dense plan"}
+            @click=${() => {
+              this._hideLabels = !this._hideLabels;
+            }}
+          >
+            <ha-icon
+              icon=${this._hideLabels ? "mdi:label-off-outline" : "mdi:label-outline"}
+            ></ha-icon>
+            Labels
+          </button>
 
-        ${this._renderContextBar()}
+          <!-- Layers: per-kind show/hide + lock (fork) — the same "dense plan
+               is hard to aim at" problem as Labels and the click-cycling
+               picker (issue #52), but for a whole kind of element at once. -->
+          <span class="pop-wrap">
+            <button
+              class="icon-btn"
+              aria-haspopup="true"
+              aria-expanded=${this._layersOpen}
+              title="Show/hide or lock each kind of element"
+              @click=${() => {
+                this._layersOpen = !this._layersOpen;
+                this._addMenuOpen = false;
+                this._floorMenuOpen = false;
+              }}
+            >
+              <ha-icon icon="mdi:layers-outline"></ha-icon>
+              Layers
+            </button>
+            ${this._layersOpen ? this._renderLayersMenu() : nothing}
+          </span>
 
-        <div class="workspace">
+          <!-- Trace template: show / hide the floor's tracing paper without
+               opening its panel. Only there when this floor has one. -->
+          ${this._trace()
+            ? html`<button
+                class="icon-btn"
+                aria-pressed=${!this._trace()!.visible}
+                title=${this._trace()!.visible
+                  ? "Hide the trace template — see the plan on its own"
+                  : "Show the trace template under the plan"}
+                @click=${() => {
+                  const visible = !this._trace()!.visible;
+                  if (!visible) this._endTraceMode();
+                  this._patchTrace({ visible });
+                }}
+              >
+                <ha-icon
+                  icon=${this._trace()!.visible ? "mdi:layers-outline" : "mdi:layers-off-outline"}
+                ></ha-icon>
+                Trace
+              </button>`
+            : nothing}
+
+
+          </div>
         <div class="canvas-outer">
         <!-- The viewport keeps the canvas's aspect ratio so its height does not
              grow with the zoom level. Otherwise zooming in made this box taller,
@@ -3239,25 +6196,31 @@ export class FloorplanCardEditor extends LitElement {
           tabindex="0"
           style=${this._fullscreen
             ? nothing
-            : `aspect-ratio:${cssNumber(c.width, DEFAULT_WIDTH)} / ${cssNumber(c.height, DEFAULT_HEIGHT)};`}
+            : `aspect-ratio:${cssNumber(c.width, DEFAULT_WIDTH)} / ${cssNumber(c.height, DEFAULT_HEIGHT)};--plan-ratio:${cssNumber(c.width, DEFAULT_WIDTH)} / ${cssNumber(c.height, DEFAULT_HEIGHT)};`}
           @wheel=${this._onCanvasWheel}
+          @scroll=${this._onCanvasScroll}
         >
           <!-- The stage doubles as the card's .plan box for overlay sizing: same
-               container query, same --fp-u, so a badge measured in canvas units
-               previews here at the size a card of this width would draw it
-               (issue #192). The editor never rotates the plan, so the canvas
-               width is what 100cqw measures against. -->
+               --fp-u, so a badge measured in canvas units previews here at the
+               size a card of this width would draw it (issue #192). The editor
+               never rotates the plan, so the stage's measured width is the
+               plan's. -->
           <div class="stage ${overlay === "plan" ? "scale-plan" : ""}"
                style="aspect-ratio: ${cssNumber(c.width, DEFAULT_WIDTH)} / ${cssNumber(
             c.height, DEFAULT_HEIGHT)}; width:${this._zoom * 100}%;
-                   --fp-plan-w: ${cssNumber(c.width, DEFAULT_WIDTH)};${skinStyle(c.skin)}">
-            <!-- Keyed on the skin, for the repaint reason documented on the
-                 card's SVG (issue #122): a var() inside a presentation
-                 attribute does not repaint when the custom property changes,
-                 so without this the canvas kept the previous skin's doors and
-                 room fills. -->
+                   --fp-plan-w: ${cssNumber(c.width, DEFAULT_WIDTH)};${overlayMinW === undefined
+            ? ""
+            : `--fp-min-w: ${overlayMinW}px;`}${skinStyle(
+            c.skin
+          )}${paletteStyle(c.palette)}">
+            <!-- Keyed on the skin and the palette, for the repaint reason
+                 documented on the card's SVG (issue #122): a var() inside a
+                 presentation attribute does not repaint when the custom
+                 property changes, so without this the canvas kept the previous
+                 skin's doors and room fills — and, since issue #265, would show
+                 a palette colour's old value while you were editing it. -->
             ${keyed(
-              c.skin ?? "",
+              `${c.skin ?? ""}|${paletteKey(c.palette)}`,
               svg`<svg
               viewBox="0 0 ${c.width} ${c.height}"
               preserveAspectRatio="none"
@@ -3274,18 +6237,28 @@ export class FloorplanCardEditor extends LitElement {
                 height=${c.height}
                 fill=${c.background ?? SKIN_PAPER}
               />
-              ${floor.image
-                ? svg`<image href=${floor.image} x="0" y="0" width=${c.width} height=${c.height}
+              ${bgImage
+                ? svg`<image href=${bgImage.href} x="0" y="0" width=${c.width} height=${c.height}
                             preserveAspectRatio=${imageFitRatio(floor.imageFit)}
-                            opacity=${floor.imageOpacity ?? 1} />`
+                            opacity=${floor.imageOpacity ?? 1}
+                            style=${bgImage.filter ? `filter: ${bgImage.filter}` : nothing} />`
                 : nothing}
+              ${this._renderTraceLayer()}
               ${this._renderGrid()}
+              ${this._renderRefFloor()}
               ${this._layerHidden.area
                 ? nothing
                 : repeat(
                     floor.areas ?? [],
                     (a, i) => a.id || i,
-                    (a) => this._renderAreaSel(a, scopingAreaId)
+                    (a, i) => this._renderAreaSel(a, scopingAreaId, roomTints[i])
+                  )}
+              ${this._layerHidden.roof
+                ? nothing
+                : repeat(
+                    floor.roofs ?? [],
+                    (r, i) => r.id || i,
+                    (r) => this._renderRoofSel(r)
                   )}
               <!-- Dead spaces (issue #88), same layer position as the card so
                    what you draw is what you get. Live while you draw: closing
@@ -3329,18 +6302,29 @@ export class FloorplanCardEditor extends LitElement {
                 // are setting, which is the pool's size at full brightness. A
                 // guide that shrank as the bulb dimmed would move while you
                 // dragged it, and would never show the size you actually typed.
-                floor.items.map((it) =>
-                  it.glow && this._isSel("item", it.id)
-                    ? svg`<circle class="glow-guide" cx=${it.x} cy=${it.y}
-                                  r=${cssNumber(it.glowRadius, DEFAULT_GLOW_RADIUS)} />`
-                    : nothing
-                )
+                floor.items.map((it) => {
+                  if (!it.glow || !this._isSel("item", it.id)) return nothing;
+                  const r = cssNumber(it.glowRadius, DEFAULT_GLOW_RADIUS);
+                  // A strip's guide is its pool's own outline (issue #298).
+                  const run = stripRun(it);
+                  if (run) return svg`<path class="glow-guide" d=${stripOutline(run, r)} />`;
+                  // A spot's guide is its cone (issue #388).
+                  const cone = spotCone(it);
+                  return cone
+                    ? svg`<polygon class="glow-guide"
+                                   points=${conePoints(it.x, it.y, r, cone.bearing, cone.width / 2)
+                                     .map((p) => `${p.x},${p.y}`).join(" ")} />`
+                    : svg`<circle class="glow-guide" cx=${it.x} cy=${it.y} r=${r} />`;
+                })
               }
               ${this._layerHidden.furniture
                 ? nothing
                 : floor.furniture.map((f) => this._renderFurnitureSel(f))}
               ${renderWallMask(floor.openings, c.width, c.height, this._wallMaskId)}
-              ${this._layerHidden.wall ? nothing : floor.walls.map((w) => this._renderWall(w))}
+              ${this._layerHidden.wall
+                ? nothing
+                : [...floor.walls, ...generatedWallSegments].map((w, index) =>
+                    this._renderWall(w, index, sideWallInfoFor(w)))}
               <!-- Room outlines, same layer position as the card so what you
                    place is what you get. Only a static borderColor draws here,
                    there being no hass to resolve a live color from — but the
@@ -3351,6 +6335,8 @@ export class FloorplanCardEditor extends LitElement {
                   renderAreaBorder(a, undefined, `${this._wallMaskId}-area-${i}`)
                 )}
               </g>
+              ${this._layerHidden.item ? nothing : floor.items.map((it) => this._renderStripSel(it))}
+              ${this._layerHidden.item ? nothing : floor.items.map((it) => this._renderSpotAim(it))}
               ${this._layerHidden.opening
                 ? nothing
                 : repeat(
@@ -3368,6 +6354,9 @@ export class FloorplanCardEditor extends LitElement {
                     (tr, i) => tr.id || i,
                     (tr) => this._renderTrackerSel(tr)
                   )}
+              ${this._layerHidden.panel
+                ? nothing
+                : floorPanels(floor).map((p) => this._renderPanelLeaderSel(p, floor))}
               ${
                 this._draftTracker
                   ? svg`<rect class="tracker-draft"
@@ -3387,6 +6376,7 @@ export class FloorplanCardEditor extends LitElement {
                   : nothing
               }
               ${this._renderAreaDraft()}
+              ${wallFindings.length ? this._renderWallCheckMarks(wallFindings, wallCheckCurrent) : nothing}
               ${
                 this._marquee
                   ? svg`<rect x=${Math.min(this._marquee.x0, this._marquee.x1)}
@@ -3396,9 +6386,13 @@ export class FloorplanCardEditor extends LitElement {
                               class="marquee" />`
                   : nothing
               }
+              ${this._renderTraceOverlay()}
             </svg>`
             )}
             <div class="items">
+              ${(c.floors ?? []).length > 1 || (c.floors ?? []).some((f) => floorSummaryShown(f, c.floorSummary))
+                ? this._renderSwitcherHandle(c)
+                : nothing}
               ${this._layerHidden.text
                 ? nothing
                 : floor.texts.map((t) => this._renderTextOverlay(t, c, overlay))}
@@ -3415,6 +6409,9 @@ export class FloorplanCardEditor extends LitElement {
               ${this._layerHidden.item
                 ? nothing
                 : floor.items.map((it) => this._renderItemOverlay(it, c, overlay))}
+              ${this._layerHidden.panel
+                ? nothing
+                : floorPanels(floor).map((p) => this._renderPanelOverlay(p, c))}
             </div>
           </div>
         </div>
@@ -3430,22 +6427,44 @@ export class FloorplanCardEditor extends LitElement {
           <button aria-label="Zoom out" title="Zoom out" @click=${() => this._setZoom(this._zoom - 0.25)}>
             <ha-icon icon="mdi:minus"></ha-icon>
           </button>
-          <button class="zoom-val-btn" title="Reset zoom to 100%" @click=${() => this._setZoom(1)}>
-            ${Math.round(this._zoom * 100)}%
+          <button class="zoom-val-btn" title="Use full canvas width (100%)" @click=${() => this._setZoom(1)}>
+            ${Math.round(this._zoom * 100)}% width
           </button>
           <button aria-label="Zoom in" title="Zoom in" @click=${() => this._setZoom(this._zoom + 0.25)}>
             <ha-icon icon="mdi:plus"></ha-icon>
           </button>
-          <button aria-label="Fit to view" title="Fit to view" @click=${this._fitView}>
-            <ha-icon icon="mdi:fit-to-screen-outline"></ha-icon>
+          <button aria-label="Fit to view" title="Fit the whole plan; refit automatically on resize"
+            aria-pressed=${this._fitToViewport} class=${this._fitToViewport ? "active" : ""} @click=${this._fitView}>
+            <ha-icon icon="mdi:fit-to-screen-outline"></ha-icon> Fit
           </button>
         </div>
         </div>
 
-        <div class="side">
-          ${this._renderElementEdit()}
-          ${this._renderPanel()}
+          ${this._renderWallCheck(wallFindings, wallCheckCurrent)}
+          ${this._renderContextBar()}
         </div>
+        <aside class="side" aria-label="Inspector">
+          <div class="inspector-heading">
+            <div class="inspector-tabs" role="tablist" aria-label="Inspector" @keydown=${this._onInspectorTabKeyDown}>
+              <button id="selection-tab" role="tab" aria-selected=${!this._projectOpen}
+                aria-controls="selection-panel" tabindex=${this._projectOpen ? -1 : 0}
+                @click=${() => this._setInspector(false)}>Selection</button>
+              <button id="project-tab" role="tab" aria-selected=${this._projectOpen}
+                aria-controls="project-panel" tabindex=${this._projectOpen ? 0 : -1}
+                @click=${() => this._setInspector(true)}>Project</button>
+            </div>
+            <button class="preview-toggle" aria-expanded=${!this._previewCollapsed}
+              @click=${() => { this._previewCollapsed = !this._previewCollapsed; }}>
+              ${this._previewCollapsed ? "Show plan" : "Hide plan"}</button>
+            <button class="canvas-jump" @click=${() => this._jumpToCanvas()}>Done</button>
+          </div>
+          <div id="selection-panel" role="tabpanel" aria-labelledby="selection-tab" ?hidden=${this._projectOpen}>
+            ${this._projectOpen ? nothing : this._renderElementEdit()}
+          </div>
+          <div id="project-panel" role="tabpanel" aria-labelledby="project-tab" ?hidden=${!this._projectOpen}>
+            ${this._projectOpen ? this._renderPanel() : nothing}
+          </div>
+        </aside>
         </div>
       </div>
     `;
@@ -3466,18 +6485,46 @@ export class FloorplanCardEditor extends LitElement {
     spec: FormSpec,
     apply: (patch: Record<string, unknown>, live: boolean) => void
   ): TemplateResult {
+    const actionNames = this._actionYaml && customElements.get("ha-yaml-editor") ? actionFieldNames(spec) : [];
+    if (actionNames.length) {
+      // `moreInfoEntity` is the dropdown's stand-in for `tap_action.entity`,
+      // which the YAML holds itself; showing both would let them disagree.
+      const rest = spec.fields.filter((f) => !actionNames.includes(f.name) && f.name !== "moreInfoEntity");
+      return html`${rest.length ? this._renderForm({ ...spec, fields: rest }, apply) : nothing}
+        ${this._renderActionYaml(spec, actionNames, apply)}`;
+    }
     if (customElements.get("ha-form")) {
+      const draft = this._numberDraft;
+      const data = draft?.form.isConnected && spec.fields.some((field) => field.name === draft.name)
+        ? { ...spec.data, [draft.name]: draft.value } : spec.data;
       return html`<ha-form
         .hass=${this.hass}
-        .data=${spec.data}
+        .data=${data}
         .schema=${spec.fields}
         .computeLabel=${formLabel}
         .computeHelper=${formHelper}
+        @focusout=${(ev: FocusEvent) => {
+          if (this._numberDraft?.form === ev.currentTarget) {
+            this._numberDraft = undefined;
+            this.requestUpdate();
+          }
+        }}
         @value-changed=${(ev: CustomEvent) => {
           // ha-form re-fires a consolidated event (detail.value = full data
           // object); keep it from bubbling out into HA's dialog.
           ev.stopPropagation();
-          const raw = diffFormValue(spec.data, ev.detail.value as Record<string, unknown>, spec.fields);
+          const raw = diffFormValue(data, ev.detail.value as Record<string, unknown>, spec.fields);
+          const changed = Object.keys(raw);
+          const field = changed.length === 1 ? spec.fields.find((f) => f.name === changed[0]) : undefined;
+          const form = ev.currentTarget as HTMLElement;
+          // HA emits on every keystroke. Keep an in-progress number in its
+          // input while the config uses the normalized value: otherwise the
+          // first "9" in "96" clamps to 10 and the next digit produces 106.
+          // Blur restores the normalized value, including empty required fields.
+          if (field && "number" in field.selector && form.matches(":focus-within")) {
+            this._numberDraft = { form, name: field.name, value: raw[field.name] };
+            this.requestUpdate();
+          }
           const patch = normalizeFormPatch(raw, spec.fields);
           const names = Object.keys(patch);
           if (!names.length) return;
@@ -3487,7 +6534,74 @@ export class FloorplanCardEditor extends LitElement {
         }}
       ></ha-form>`;
     }
-    return html`${spec.fields.map((f) => this._renderFallbackField(spec, f, apply))}`;
+    return html`${spec.fields.map((f) => this._renderFallbackField(spec, f, apply))}
+      ${spec.fields.some((field) => "ui_action" in field.selector)
+        ? html`<p class="hint action-editor-note">Edit tap, hold and double-tap actions in the Home Assistant editor.</p>`
+        : nothing}`;
+  }
+
+  /** The Behavior group's actions in HA's own YAML editor (issue #314). */
+  private _renderActionYaml(
+    spec: FormSpec,
+    names: string[],
+    apply: (patch: Record<string, unknown>, live: boolean) => void
+  ): TemplateResult {
+    const value: Record<string, unknown> = {};
+    for (const name of names) if (spec.data[name] != null) value[name] = spec.data[name];
+    const primary = this._primary();
+    const key = primary ? `${primary.kind}:${primary.id}` : "";
+    const json = JSON.stringify(value);
+    const seen = this._actionYamlSeen;
+    if (seen.key !== key || seen.json !== json) {
+      this._actionYamlSeen = { key, json, gen: seen.gen + 1 };
+      // A refused edit's message belongs to the YAML it was about; a new
+      // element (or an undo) brings fresh YAML, so drop it.
+      if (this._actionYamlError) this._actionYamlError = "";
+    }
+    return html`<div class="action-yaml">
+      ${keyed(this._actionYamlSeen.gen, html`<ha-yaml-editor
+        .hass=${this.hass}
+        .defaultValue=${value}
+        @value-changed=${(ev: CustomEvent<{ value: unknown; isValid?: boolean }>) => {
+          ev.stopPropagation();
+          if (ev.detail.isValid === false) return;
+          const result = actionYamlPatch(ev.detail.value, names);
+          if ("error" in result) {
+            this._actionYamlError = result.error;
+            return;
+          }
+          this._actionYamlError = "";
+          const next: Record<string, unknown> = {};
+          for (const name of names) if (result.patch[name] !== undefined) next[name] = result.patch[name];
+          const nextJson = JSON.stringify(next);
+          if (nextJson === this._actionYamlSeen.json) return;
+          this._actionYamlSeen = { ...this._actionYamlSeen, json: nextJson };
+          // Live, like typing in a field: one undo step per burst of edits.
+          apply(spec.toPatch(result.patch), true);
+        }}
+      ></ha-yaml-editor>`)}
+      ${this._actionYamlError
+        ? html`<p class="hint action-yaml-error" role="alert">${this._actionYamlError}</p>`
+        : nothing}
+    </div>`;
+  }
+
+  private _renderEssentialForm(
+    spec: FormSpec,
+    names: readonly string[],
+    apply: (patch: Record<string, unknown>, live: boolean) => void
+  ): TemplateResult {
+    return html`<div class="essential-fields">
+      ${formSlice(spec, names).fields.map((field) => {
+        const number = field.selector.number as Record<string, unknown> | undefined;
+        const compact = number ? { ...field, selector: { number: { ...number, mode: "box" } } }
+          : field.name === "goToFloor" ? { ...field, helper: "Tap this object to change floors." } : field;
+        const compactColumn = number || field.name === "hand";
+        return html`<div class=${compactColumn ? "essential-field" : "essential-field full"}>
+          ${this._renderForm({ ...spec, fields: [compact] }, apply)}
+        </div>`;
+      })}
+    </div>`;
   }
 
   private _applyFallback(
@@ -3521,8 +6635,8 @@ export class FloorplanCardEditor extends LitElement {
       if (select.custom_value) {
         const listId = `sel-${f.name}-${options.length}`;
         return html`<div class="row wide">
-          <label>${f.label}</label>
-          <input
+          <label for=${`field-${f.name}`}>${f.label}</label>
+          <input id=${`field-${f.name}`}
             type="text"
             list=${listId}
             .value=${String(value ?? "")}
@@ -3535,8 +6649,8 @@ export class FloorplanCardEditor extends LitElement {
         </div>`;
       }
       return html`<div class="row">
-        <label>${f.label}</label>
-        <select
+        <label for=${`field-${f.name}`}>${f.label}</label>
+        <select id=${`field-${f.name}`}
           .value=${String(value ?? "")}
           @change=${(e: Event) =>
             this._applyFallback(spec, f, (e.target as HTMLSelectElement).value, false, apply)}
@@ -3549,8 +6663,8 @@ export class FloorplanCardEditor extends LitElement {
     }
     if ("boolean" in sel) {
       return html`<div class="row">
-        <label>${f.label}</label>
-        <input
+        <label for=${`field-${f.name}`}>${f.label}</label>
+        <input id=${`field-${f.name}`}
           type="checkbox"
           .checked=${!!value}
           @change=${(e: Event) =>
@@ -3562,9 +6676,9 @@ export class FloorplanCardEditor extends LitElement {
       const n = sel.number as { min?: number; max?: number; step?: number; mode?: string };
       const slider = n.mode === "slider";
       return html`<div class="row">
-        <label>${f.label}</label>
+        <label for=${`field-${f.name}`}>${f.label}</label>
         ${slider
-          ? html`<input
+          ? html`<input aria-label=${f.label}
               type="range"
               min=${n.min ?? 0}
               max=${n.max ?? 100}
@@ -3574,7 +6688,7 @@ export class FloorplanCardEditor extends LitElement {
                 this._applyFallback(spec, f, Number((e.target as HTMLInputElement).value), true, apply)}
             />`
           : nothing}
-        <input
+        <input id=${`field-${f.name}`}
           class="num"
           type="number"
           min=${n.min ?? nothing}
@@ -3603,19 +6717,20 @@ export class FloorplanCardEditor extends LitElement {
         include_entities?: string[];
       };
       return html`<div class="row wide">
-        <label>${f.label}</label>
+        <label for=${`field-${f.name}`}>${f.label}</label>
         ${this._renderEntityPicker(
           String(value ?? ""),
           (v) => this._applyFallback(spec, f, v, false, apply),
           entitySel.filter?.[0]?.domain,
-          entitySel.include_entities
+          entitySel.include_entities,
+          `field-${f.name}`
         )}
       </div>`;
     }
     if ("icon" in sel) {
       return html`<div class="row wide">
-        <label>${f.label}</label>
-        <input
+        <label for=${`field-${f.name}`}>${f.label}</label>
+        <input id=${`field-${f.name}`}
           type="text"
           placeholder=${(sel.icon as { placeholder?: string }).placeholder ?? "mdi:…"}
           .value=${String(value ?? "")}
@@ -3627,8 +6742,8 @@ export class FloorplanCardEditor extends LitElement {
     // Actions need HA's action editor — configurable via YAML outside HA.
     if ("ui_action" in sel) return html`${nothing}`;
     return html`<div class="row">
-      <label>${f.label}</label>
-      <input
+      <label for=${`field-${f.name}`}>${f.label}</label>
+      <input id=${`field-${f.name}`}
         type="text"
         .value=${String(value ?? "")}
         @input=${(e: Event) =>
@@ -3641,10 +6756,12 @@ export class FloorplanCardEditor extends LitElement {
     value: string,
     onChange: (entity: string) => void,
     includeDomains?: string[],
-    includeEntities?: string[]
+    includeEntities?: string[],
+    inputId?: string
   ): TemplateResult {
     if (customElements.get("ha-entity-picker")) {
       return html`<ha-entity-picker
+        id=${inputId ?? nothing}
         .hass=${this.hass}
         .value=${value}
         .includeDomains=${includeDomains}
@@ -3654,6 +6771,7 @@ export class FloorplanCardEditor extends LitElement {
       ></ha-entity-picker>`;
     }
     return html`<input
+      id=${inputId ?? nothing}
       type="text"
       placeholder="sensor.example"
       .value=${value}
@@ -3751,6 +6869,67 @@ export class FloorplanCardEditor extends LitElement {
     this._addQuery = "";
   }
 
+  private _chooseTool(tool: Tool): void {
+    if (this.localDevicesOnly && tool !== "select") return;
+    this._endTraceMode();
+    this._tool = tool;
+    this._mobileInspector = false;
+    this._draft = null;
+    this._draftTracker = null;
+    this._draftArea = null;
+    this._areaHover = null;
+    this._areaDragStart = null;
+    this._areaDragCurrent = null;
+    this._clearAreaDragTimer();
+    this._areaDragMoved = false;
+  }
+
+  private _setInspector(project: boolean): void {
+    this._numberDraft = undefined;
+    this._projectOpen = project;
+    this.renderRoot.querySelector<HTMLElement>(".side")?.scrollTo({ top: 0 });
+  }
+
+  private _onInspectorTabKeyDown = async (event: KeyboardEvent): Promise<void> => {
+    if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
+    event.preventDefault();
+    const project = event.key === "Home" ? false : event.key === "End" ? true : !this._projectOpen;
+    this._setInspector(project);
+    await this.updateComplete;
+    this.renderRoot.querySelector<HTMLButtonElement>(project ? "#project-tab" : "#selection-tab")?.focus();
+  };
+
+  private async _jumpToInspector(project = false): Promise<void> {
+    this._setInspector(project);
+    this._mobileInspector = true;
+    await this.updateComplete;
+    this.renderRoot.querySelector<HTMLElement>(project ? "#project-tab" : "#selection-tab")?.focus({ preventScroll: true });
+  }
+
+  private async _jumpToCanvas(): Promise<void> {
+    this._mobileInspector = false;
+    await this.updateComplete;
+    this._canvasWrap?.focus({ preventScroll: true });
+  }
+
+  /** A smaller preview should pan to the edited object without replacing manual zoom. */
+  private _keepSelectionInPreview(): void {
+    if (!this._mobileInspector || this._projectOpen || this._gesturePointer !== null) return;
+    const done = this.renderRoot.querySelector<HTMLElement>(".canvas-jump");
+    const selected = this.renderRoot.querySelector<Element>(".stage .selected");
+    const wrap = this._canvasWrap;
+    if (!done?.getClientRects().length || !wrap?.clientHeight || !selected) return;
+    const view = wrap.getBoundingClientRect();
+    const target = selected.getBoundingClientRect();
+    const right = view.left + wrap.clientWidth;
+    const bottom = view.top + wrap.clientHeight;
+    if (target.left < view.left || target.right > right || target.top < view.top || target.bottom > bottom) {
+      this._scrollCanvas(wrap.scrollLeft + (target.left + target.right - view.left - right) / 2,
+        wrap.scrollTop + (target.top + target.bottom - view.top - bottom) / 2);
+    }
+  }
+
+
   /**
    * Save the card to the dashboard and stay in the editor (issue #198).
    *
@@ -3838,6 +7017,7 @@ export class FloorplanCardEditor extends LitElement {
   }
 
   private _renderAddMenu(): TemplateResult {
+    if (this.localDevicesOnly) return html`<div class="pop left add-pop"><button class="add-entry" @click=${() => { this._addItem("generic"); this._addMenuOpen = false; }}><ha-icon icon="mdi:lightbulb-outline"></ha-icon> Device</button></div>`;
     const close = () => {
       this._addMenuOpen = false;
       this._addQuery = "";
@@ -3849,6 +7029,7 @@ export class FloorplanCardEditor extends LitElement {
 
     return html`
       <div class="pop left add-pop">
+        <div class="add-shortcuts">
         <button
           class="add-entry"
           @click=${() => {
@@ -3867,6 +7048,16 @@ export class FloorplanCardEditor extends LitElement {
         >
           <ha-icon icon="mdi:format-text"></ha-icon> Text
         </button>
+        <button
+          class="add-entry"
+          @click=${() => {
+            this._addPanel();
+            close();
+          }}
+        >
+          <ha-icon icon="mdi:card-text-outline"></ha-icon> Panel
+        </button>
+        </div>
         <div class="furn-search">
           <ha-icon icon="mdi:magnify"></ha-icon>
           <input
@@ -3929,7 +7120,7 @@ export class FloorplanCardEditor extends LitElement {
   }
 
   /**
-   * Per-element editor area, rendered BELOW the canvas with a small title.
+   * Per-element properties in the inspector beside the canvas (below on mobile).
    * Kept separate from the project panel so users can tell the two apart, and
    * separate from the context bar so the bar's height stays stable across
    * selection changes (the canvas no longer jumps when you click around).
@@ -3940,21 +7131,65 @@ export class FloorplanCardEditor extends LitElement {
     if (n === 0 || !sel) {
       return html`
         <section class="edit-area">
-          <h3 class="section-title">Element</h3>
-          <p class="hint">Select an element on the canvas to edit its properties here.</p>
+          <div class="inspector-empty">
+            <ha-icon icon="mdi:cursor-default-outline"></ha-icon>
+            <strong>Select an object</strong>
+            <p>Select a wall, room or object to edit its properties.</p>
+            <span>Drag a box to select several.</span>
+          </div>
         </section>
       `;
     }
     // Header names the selection and carries its actions, so everything about
     // the selected element lives in one place (the context bar stays tool-only).
     const summary = n > 1 ? `${n} elements selected` : this._selectionSummary(sel);
-    const icon = n > 1 ? "mdi:select-group" : SEL_KIND_ICON[sel.kind];
+    if (this._hasInheritedSelection()) return html`
+      <section class="edit-area">
+        <div class="edit-head"><ha-icon icon="mdi:lock" aria-hidden="true"></ha-icon><span class="edit-title">${summary}</span><span class="head-spacer"></span></div>
+        <p class="hint inherited-note">Inherited from the source card. Edit this element in the source card.</p>
+      </section>`;
+    const furniture = n === 1 && sel.kind === "furniture" ? this._floor().furniture.find((f) => f.id === sel.id) : undefined;
+    const item = n === 1 && sel.kind === "item" ? this._floor().items.find((it) => it.id === sel.id) : undefined;
+    const opening = n === 1 && sel.kind === "opening" ? this._floor().openings.find((o) => o.id === sel.id) : undefined;
+    const icon = n > 1 ? "mdi:select-group" : item
+      ? resolveItemIcon(item, this.hass?.states[item.entity], this.hass?.entities?.[item.entity]?.icon)
+      : opening ? TOOL_META[opening.type].icon : SEL_KIND_ICON[sel.kind];
     return html`
       <section class="edit-area">
         <div class="edit-head">
-          <ha-icon icon=${icon}></ha-icon>
+          ${furniture ? (() => {
+            const { w, h } = symbolSize(furniture.type, this._symbols());
+            const pad = Math.max(w, h) * .2 + 6;
+            return html`<svg class="selection-symbol" aria-hidden="true" viewBox=${`${-w / 2 - pad} ${-h / 2 - pad} ${w + 2 * pad} ${h + 2 * pad}`}>
+              ${renderFurniture({ ...furniture, x: 0, y: 0, angle: 0, w, h }, "currentColor", this._symbols())}
+            </svg>`;
+          })() : html`<ha-icon icon=${icon} aria-hidden="true"></ha-icon>`}
           <span class="edit-title" title=${summary}>${summary}</span>
           <span class="head-spacer"></span>
+          ${(() => {
+            // Lock in place (issue #191). Beside duplicate and delete because
+            // it is the same kind of thing — an action on the selection, not a
+            // property of it — and because this header is the one place that
+            // says what a selected element can have done to it.
+            //
+            // With several selected the button reports the whole group: it
+            // reads "locked" only when every one of them is, so the first
+            // press pins whatever is still loose rather than unpinning the
+            // ones already done.
+            const f = this._floor();
+            const all = this._selection.every((x) => isLocked(f, x));
+            return html`<button
+              class=${all ? "on" : ""}
+              aria-label=${all ? "Unlock" : "Lock in place"}
+              aria-pressed=${all ? "true" : "false"}
+              title=${all
+                ? "Unlock — let it be dragged again"
+                : "Lock in place — it can still be selected and edited, just not moved"}
+              @click=${() => this._setLocked(!all)}
+            >
+              <ha-icon icon=${all ? "mdi:lock" : "mdi:lock-open-variant-outline"}></ha-icon>
+            </button>`;
+          })()}
           <button aria-label="Duplicate" title="Duplicate (Ctrl/Cmd+D)" @click=${this._duplicate}>
             <ha-icon icon="mdi:content-duplicate"></ha-icon>
           </button>
@@ -3966,25 +7201,152 @@ export class FloorplanCardEditor extends LitElement {
           ? html`<p class="hint">
               Edit elements one at a time. Drag any selected element to move the whole group.
             </p>`
-          : html`${this._renderAreaScopeHint()}
-              <div class="rows">${this._renderSelectionEditor()}</div>`}
+          : html`
+              ${this._renderPagePicker(SELECTION_PAGES[sel.kind], false)}
+              ${this._renderAreaScopeHint()}
+              <div id="object-settings-page" role=${SELECTION_PAGES[sel.kind].length > 1 ? "tabpanel" : nothing}
+                aria-labelledby=${SELECTION_PAGES[sel.kind].length > 1 ? `object-category-${this._selectionPage}` : nothing}
+                class="rows ${this._selectionPage === "properties" ? "essential-properties" : "category-properties"}">${this._renderSelectionEditor()}</div>`}
       </section>
     `;
   }
 
-  private _renderWall(w: Wall): TemplateResult {
+  /**
+   * The aiming handle of a selected spot (issue #388): a handle at the tip of
+   * its cone, on the guide, that turns the cone to follow the pointer.
+   */
+  private _renderSpotAim(it: FloorItem): TemplateResult | typeof nothing {
+    if (!it.glow || !this._isSel("item", it.id) || it.locked) return nothing;
+    const cone = spotCone(it);
+    if (!cone) return nothing;
+    const a = (cone.bearing * Math.PI) / 180;
+    const dx = Math.sin(a);
+    const dy = -Math.cos(a);
+    // At the tip of the guide, unless that is off the plan — a long throw from
+    // near a wall — when it is pulled in along the beam to stay in reach.
+    const c = this._config;
+    const toEdge = (p: number, d: number, max: number) =>
+      d > 1e-9 ? (max - SPOT_AIM_INSET - p) / d : d < -1e-9 ? (SPOT_AIM_INSET - p) / d : Infinity;
+    const t = Math.max(
+      SPOT_AIM_INSET,
+      Math.min(cssNumber(it.glowRadius, DEFAULT_GLOW_RADIUS), toEdge(it.x, dx, c.width), toEdge(it.y, dy, c.height)),
+    );
+    return svg`<circle class="handle spot-aim" r="7"
+                       cx=${it.x + dx * t} cy=${it.y + dy * t}
+                       @pointerdown=${(e: PointerEvent) =>
+                         this._startDrag(e, { kind: "item", id: it.id }, undefined, undefined, undefined, undefined, true)} />`;
+  }
+
+  /**
+   * An LED strip's run (issue #298), and — while its device is selected — a
+   * handle on each end, dragged like a wall's. The device's own icon still
+   * selects and moves it; the run follows because it is centred on the icon.
+   */
+  private _renderStripSel(it: FloorItem): TemplateResult | typeof nothing {
+    const run = it.glow ? stripRun(it) : undefined;
+    if (!run) return nothing;
+    const lit = editorGlowPaint(it, it.entity ? this.hass?.states[it.entity] : undefined);
+    // Pinned devices show no handles, as pinned walls do (issue #191).
+    const handles = this._isSel("item", it.id) && !it.locked;
+    return svg`
+      ${renderStripLine(run, lit?.color)}
+      ${
+        handles
+          ? svg`
+              <circle cx=${run.x1} cy=${run.y1} r="7" class="handle"
+                      @pointerdown=${(e: PointerEvent) =>
+                        this._startDrag(e, { kind: "item", id: it.id }, undefined, undefined, undefined, 1)} />
+              <circle cx=${run.x2} cy=${run.y2} r="7" class="handle"
+                      @pointerdown=${(e: PointerEvent) =>
+                        this._startDrag(e, { kind: "item", id: it.id }, undefined, undefined, undefined, 2)} />`
+          : nothing
+      }`;
+  }
+
+  private _renderWall(
+    w: Wall,
+    index: number,
+    sideWallInfo?: { area: Area; side: RectAreaSide; edgeIndex: number; segmentIndex: number }
+  ): TemplateResult {
     const selected = this._isSel("wall", w.id);
+    const selectedSideWall = !!sideWallInfo && !!this._selectedWallSegment &&
+      this._selectedWallSegment.areaId === sideWallInfo.area.id &&
+      this._selectedWallSegment.side === sideWallInfo.side &&
+      this._selectedWallSegment.edgeIndex === sideWallInfo.edgeIndex &&
+      this._selectedWallSegment.segmentIndex === sideWallInfo.segmentIndex;
+    const segmentHandlesVisible = selected || selectedSideWall;
+    // A pinned wall still *looks* selected — it is — but shows no endpoint
+    // handles (issue #191): they would be drawn as grab targets that refuse
+    // to grab, and their absence is the clearest signal on the canvas that
+    // the wall is pinned.
+    const handles = segmentHandlesVisible && !w.locked;
+    const sideWallSide = sideWallInfo?.side;
+    const sideWallIndex = sideWallInfo?.edgeIndex ?? -1;
+    const sideWallToggle = !!sideWallInfo && !sideWallInfo.area.locked;
+    const sideState = sideWallInfo
+      ? rectAreaSideWallSegments(sideWallInfo.area.sideWalls?.[sideWallInfo.side])[sideWallInfo.segmentIndex]?.state
+      : undefined;
+    const segmentModifierActive = !!sideWallInfo && (this._areaEdgeModifier !== null || selectedSideWall);
+    const sideIsHorizontal = Math.abs(w.y1 - w.y2) < RECT_AREA_EPSILON;
+    const edgeCursorClass = sideIsHorizontal ? "ns" : "ew";
+    const paint = planFinish(w, `${this._wallMaskId}-finish-${index}`);
+    const style = w.divider ? dividerStrokeStyle() : wallStrokeStyle(w.thickness, w.kind) + (paint?.style ?? "");
     return svg`
       <g>
         <line x1=${w.x1} y1=${w.y1} x2=${w.x2} y2=${w.y2}
-              class="wall-hit"
-              @pointerdown=${(e: PointerEvent) => this._startDrag(e, { kind: "wall", id: w.id })} />
+              class=${["wall-hit", sideWallInfo ? "side-wall-edge" : "", selectedSideWall ? "selected" : "", edgeCursorClass].filter(Boolean).join(" ")}
+              @pointerdown=${(e: PointerEvent) => {
+                if (sideWallInfo) {
+                  if (e.ctrlKey || e.metaKey) {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    this._selectedWallSegment = {
+                      areaId: sideWallInfo.area.id,
+                      side: sideWallInfo.side,
+                      edgeIndex: sideWallInfo.edgeIndex,
+                      segmentIndex: sideWallInfo.segmentIndex,
+                    };
+                    this._selection = [];
+                    this._startSideWallSegmentDrag(e, sideWallInfo, "segment");
+                    return;
+                  }
+                  if (selectedSideWall || e.shiftKey || this._areaEdgeModifier !== null) {
+                    this._startSideWallSegmentDrag(e, sideWallInfo, "segment");
+                    return;
+                  }
+                  this._clearSelectedWallSegment();
+                  this._startDrag(e, { kind: "area", id: sideWallInfo.area.id }, undefined, undefined, sideWallIndex);
+                  return;
+                }
+                this._clearSelectedWallSegment();
+                this._startDrag(e, { kind: "wall", id: w.id });
+              }}
+              @click=${(e: PointerEvent) => {
+                if (sideWallInfo && (e.ctrlKey || e.metaKey)) {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  this._selectedWallSegment = {
+                    areaId: sideWallInfo.area.id,
+                    side: sideWallInfo.side,
+                    edgeIndex: sideWallInfo.edgeIndex,
+                    segmentIndex: sideWallInfo.segmentIndex,
+                  };
+                  this._selection = [];
+                }
+              }}
+              @dblclick=${(e: PointerEvent) => {
+                if (!sideWallInfo) return;
+                e.preventDefault();
+                e.stopPropagation();
+                this._toggleRectAreaSide(sideWallInfo.area, sideWallIndex, e);
+              }} />
+        ${paint?.defs}
         <g class="fp-wall-neon"><line x1=${w.x1} y1=${w.y1} x2=${w.x2} y2=${w.y2}
-              class="wall ${selected ? "selected" : ""}"
+            class="wall ${selected ? "selected" : ""} ${isRailing(w) ? "railing" : ""} ${sideWallInfo ? "side-wall-edge" : ""} ${edgeCursorClass}"
               mask=${`url(#${this._wallMaskId})`}
-              style=${wallStrokeStyle(w.thickness)} stroke-linecap="round" /></g>
+              style=${style} stroke-linecap="round" /></g>
         ${
-          selected
+          handles
             ? svg`
                 <circle cx=${w.x1} cy=${w.y1} r="9" class="handle"
                         @pointerdown=${(e: PointerEvent) =>
@@ -3994,16 +7356,62 @@ export class FloorplanCardEditor extends LitElement {
                           this._startDrag(e, { kind: "wall", id: w.id }, 2)} />`
             : nothing
         }
+              ${
+                segmentModifierActive
+                  ? svg`
+                <circle cx=${w.x1} cy=${w.y1} r="6" class="handle side-wall-segment-handle ${edgeCursorClass}"
+                  @pointerdown=${(e: PointerEvent) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    this._startSideWallSegmentDrag(e, sideWallInfo!, "start");
+                  }} />
+                <circle cx=${w.x2} cy=${w.y2} r="6" class="handle side-wall-segment-handle ${edgeCursorClass}"
+                  @pointerdown=${(e: PointerEvent) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    this._startSideWallSegmentDrag(e, sideWallInfo!, "end");
+                  }} />`
+                  : nothing
+              }
+        ${
+          sideWallToggle
+            ? svg`
+                <path
+                  d=${(() => {
+                    const cx = (w.x1 + w.x2) / 2;
+                    const cy = (w.y1 + w.y2) / 2;
+                    const s = 7;
+                    return `M ${cx} ${cy - s} L ${cx + s} ${cy} L ${cx} ${cy + s} L ${cx - s} ${cy} Z`;
+                  })()}
+                  class=${["area-wall-toggle", sideState ?? "none"].join(" ")}
+                  title=${sideState ? `Double-click to cycle this ${sideWallSide} wall: ${sideState}` : `Double-click to add a wall on the ${sideWallSide} side`}
+                  @pointerdown=${(e: PointerEvent) => {
+                    if (this._tool !== "select") return;
+                    e.preventDefault();
+                    e.stopPropagation();
+                    this._startSideWallSegmentDrag(e, sideWallInfo!, "segment");
+                  }}
+                  @dblclick=${(e: PointerEvent) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    this._toggleRectAreaSide(sideWallInfo!.area, sideWallIndex, e);
+                  }} />`
+            : nothing
+        }
       </g>`;
   }
 
   private _renderOpeningSel(o: Opening): TemplateResult {
     const selected = this._isSel("opening", o.id);
+    const color = selected ? "var(--primary-color, #03a9f4)" : SKIN_WALL;
     return svg`
       <g class="opening-hit"
          @pointerdown=${(e: PointerEvent) => this._startDrag(e, { kind: "opening", id: o.id })}>
         ${renderOpening(o, {
-          color: selected ? "var(--primary-color, #03a9f4)" : SKIN_WALL,
+          color,
+          // The closed colour previews here too (issue #228) — unless this is
+          // the selected opening, whose whole symbol goes blue to show that.
+          inactive: selected ? undefined : o.inactiveColor,
           open: openingDefaultOpen(o),
           // Draw sliding / rolling openings partly open in the editor so the
           // motion is visible — closed, both look like a plain band, which
@@ -4015,7 +7423,62 @@ export class FloorplanCardEditor extends LitElement {
             ? { amount: 0.55, style: shutterStyleOf(o), flip: o.shutterFlipV }
             : undefined,
         })}
+        ${
+          // A skylight is an outline around empty floor, and the strokes are
+          // all there is to grab: without this you can only pick it up by its
+          // frame or by a dashed diagonal, which on a large roof light means
+          // most of the shape you are looking at does not answer the pointer.
+          // The card gives every pressable opening the same target for the
+          // same reason (openingHitSize); the wall openings do not need one
+          // here because a door's own symbol is barely wider than the target
+          // would be.
+          openingIsSkylight(o)
+            ? (() => {
+                const hit = openingHitSize(o);
+                return svg`<rect class="skylight-hit"
+                    x=${o.x - hit.width / 2} y=${o.y - hit.height / 2}
+                    width=${hit.width} height=${hit.height}
+                    transform="rotate(${o.angle} ${o.x} ${o.y})" />`;
+              })()
+            : nothing
+        }
+        ${
+          // A passage draws nothing on the card — the gap in the wall is the
+          // whole symbol (issue #309) — which here would leave nothing to see
+          // and nothing to grab. So the editor alone marks it: the gap itself
+          // as the target, and a dashed line across it that turns blue with
+          // the selection the way a door's own symbol does.
+          openingIsPassage(o)
+            ? (() => {
+                const hit = openingHitSize(o);
+                const half = o.length / 2;
+                return svg`<g transform="translate(${o.x} ${o.y}) rotate(${o.angle})">
+                    <rect class="passage-hit"
+                        x=${-hit.width / 2} y=${-hit.height / 2}
+                        width=${hit.width} height=${hit.height} />
+                    <line class="passage-mark" x1=${-half} y1="0" x2=${half} y2="0"
+                        stroke=${color} stroke-width="1.5" stroke-dasharray="4 3" />
+                  </g>`;
+              })()
+            : nothing
+        }
       </g>`;
+  }
+
+  private _renderPanelLeaderSel(p: FloorInfoPanel, floor: Floor): TemplateResult | typeof nothing {
+    if (p.showLeaderLine === false) return nothing;
+    const anchor = resolvePanelAnchor(p, floor);
+    if (!anchor) return nothing;
+    const path = computeLeaderLinePath(anchor, p);
+    const selected = this._isSel("panel", p.id);
+    const color = cssColorOr(p.color, "#00e5ff");
+    return svg`
+      <g class="panel-leader-sel ${selected ? "selected" : ""}">
+        <circle cx=${anchor.x} cy=${anchor.y} r="3" fill=${color} opacity="0.8" />
+        <path d=${path} fill="none" stroke=${color} stroke-width="1.2" stroke-dasharray="3,3" opacity="0.6" />
+        <circle cx=${p.x} cy=${p.y} r="2.5" fill=${color} opacity="0.8" />
+      </g>
+    `;
   }
 
   /**
@@ -4055,10 +7518,16 @@ export class FloorplanCardEditor extends LitElement {
 
   private _renderFurnitureSel(f: Furniture): TemplateResult {
     const selected = this._isSel("furniture", f.id);
+    const hidden = !isFurnitureVisible(f, this.hass);
     return svg`
-      <g class="furn-hit ${selected ? "selected" : ""}"
+      <g class="furn-hit ${selected ? "selected" : ""} ${hidden ? "card-hidden" : ""}"
          @pointerdown=${(e: PointerEvent) => this._startDrag(e, { kind: "furniture", id: f.id })}>
-        ${renderFurniture(f, undefined, this._symbols())}
+        ${
+          // A center curtain previews as its pair, at full size: no cover
+          // state in the editor, so each half is drawn fully across (#196).
+          shownPieces({ ...f, entity: undefined }, undefined, this._symbols())
+            .map((p) => renderFurniture({ ...p, entity: f.entity }, undefined, this._symbols()))
+        }
         ${
           selected
             ? svg`<rect x=${f.x - f.w / 2 - 4} y=${f.y - f.h / 2 - 4}
@@ -4086,7 +7555,7 @@ export class FloorplanCardEditor extends LitElement {
     const id = this._scopingAreaId();
     if (!id) return nothing;
     const area = (this._floor().areas ?? []).find((a) => a.id === id);
-    const name = area?.name ? area.name : "this area";
+    const name = area?.name ? area.name : "this room";
     // The switch lives on the Area element, which is a deselect-navigate-
     // reselect round trip from here — issue #94 was exactly someone reading
     // the old wording and finding no such control. Offer it inline instead.
@@ -4095,7 +7564,7 @@ export class FloorplanCardEditor extends LitElement {
       <span>Only entities in <strong>${name}</strong> are listed.</span>
       <button
         class="link-btn"
-        title="Turn off Filter entities for this area — every entity becomes selectable"
+        title="Turn off Filter entities for this room — every entity becomes selectable"
         @click=${() => this._updateArea(id, { filterEntities: false })}
       >
         Show all
@@ -4103,24 +7572,366 @@ export class FloorplanCardEditor extends LitElement {
     </p>`;
   }
 
-  private _renderAreaSel(a: Area, scopingId?: string): TemplateResult {
+  private _toggleRectAreaSide(a: Area, edgeIndex: number, ev?: PointerEvent): void {
+    const side = this._rectAreaEdgeSide(a, edgeIndex);
+    const interval = this._edgeIntervalOnSideBoundary(a, side, edgeIndex);
+    if (!interval) {
+      editorDebug("_toggleRectAreaSide:skip-non-boundary-edge", {
+        areaId: a.id,
+        edgeIndex,
+        side,
+        points: a.points,
+      });
+      return;
+    }
+    const localClickT = this._rectAreaEdgeFraction(a, edgeIndex, ev);
+    const clickT = interval.start + (interval.end - interval.start) * this._edgeAscendingFraction(a, edgeIndex, side, localClickT);
+    editorDebug("_toggleRectAreaSide:before", {
+      areaId: a.id,
+      edgeIndex,
+      localClickT,
+      clickT,
+      interval,
+      side,
+      area: a,
+    });
+    const updated = toggleRectAreaSide(a, edgeIndex, clickT, interval);
+    if (updated) {
+      editorDebug("_toggleRectAreaSide:after", {
+        areaId: a.id,
+        edgeIndex,
+        before: a.sideWalls,
+        after: updated.sideWalls,
+        updated,
+      });
+      this._updateArea(a.id, { sideWalls: updated.sideWalls });
+    }
+  }
+
+  private _rectAreaEdgeFraction(a: Area, edgeIndex: number, ev?: PointerEvent): number {
+    if (!ev) return rectAreaEdgeFraction(a, edgeIndex);
+    if (ev.clientX === 0 && ev.clientY === 0) return rectAreaEdgeFraction(a, edgeIndex, { x: 0, y: 0 });
+    return rectAreaEdgeFraction(a, edgeIndex, this._toVirtual(ev, false));
+  }
+
+  /**
+   * `localClickT` (from {@link _rectAreaEdgeFraction}) runs from this edge's
+   * own start vertex to its end vertex; `_edgeIntervalOnSideBoundary`'s
+   * interval always runs in ascending x (top/bottom) or ascending y
+   * (left/right), regardless of winding. The two agree only when the edge
+   * happens to run the same way — on a clockwise rectangle that's true for
+   * top/right but false for bottom/left, so combining them unflipped placed
+   * a click's result mirrored across the edge's midpoint on those sides.
+   */
+  private _edgeAscendingFraction(a: Area, edgeIndex: number, side: RectAreaSide, localClickT: number): number {
+    const p = a.points[edgeIndex];
+    const next = a.points[(edgeIndex + 1) % a.points.length];
+    if (!p || !next) return localClickT;
+    const ascending = side === "top" || side === "bottom" ? next.x >= p.x : next.y >= p.y;
+    return ascending ? localClickT : 1 - localClickT;
+  }
+
+  private _splitRectAreaSide(a: Area, edgeIndex: number, ev: PointerEvent): void {
+    const side = this._rectAreaEdgeSide(a, edgeIndex);
+    const interval = this._edgeIntervalOnSideBoundary(a, side, edgeIndex);
+    const localClickT = this._rectAreaEdgeFraction(a, edgeIndex, ev);
+    const clickT = interval
+      ? interval.start + (interval.end - interval.start) * this._edgeAscendingFraction(a, edgeIndex, side, localClickT)
+      : localClickT;
+    const updated = splitRectAreaSide(a, edgeIndex, clickT, !(ev.clientX === 0 && ev.clientY === 0));
+    if (updated) this._updateArea(a.id, { sideWalls: updated.sideWalls });
+  }
+
+  private _mergeRectAreaSide(a: Area, edgeIndex: number): void {
+    if (a.locked) return;
+    const nextAreas = mergeRectAreaSide(a, edgeIndex, this._floor().areas ?? []);
+    if (nextAreas) this._commitFloor({ areas: nextAreas });
+  }
+
+  private _rectAreaEdgeSide(a: Area, edgeIndex: number): RectAreaSide {
+    return rectAreaEdgeSide(a, edgeIndex);
+  }
+
+  private _clickRectAreaSide(ev: PointerEvent, a: Area, edgeIndex: number): void {
+    if (this._tool !== "select") return;
+    ev.preventDefault();
+    ev.stopPropagation();
+    const side = this._rectAreaEdgeSide(a, edgeIndex);
+    const current = a.sideWalls?.[side];
+    const interval = this._edgeIntervalOnSideBoundary(a, side, edgeIndex);
+    const localClickT = this._rectAreaEdgeFraction(a, edgeIndex, ev);
+    const clickT = interval
+      ? interval.start + (interval.end - interval.start) * this._edgeAscendingFraction(a, edgeIndex, side, localClickT)
+      : localClickT;
+    const edgeSideState = this._rectAreaEdgeSideState(a, edgeIndex);
+    editorDebug("_clickRectAreaSide:input", {
+      areaId: a.id,
+      edgeIndex,
+      side,
+      interval,
+      localClickT,
+      clickT,
+      current,
+      edgeSideState,
+      sideWalls: a.sideWalls,
+      ctrl: ev.ctrlKey,
+      meta: ev.metaKey,
+      shift: ev.shiftKey,
+    });
+    const hasWallOrDivider = edgeSideState === "wall" || edgeSideState === "divider";
+    if (ev.ctrlKey || ev.metaKey) {
+      this._splitRectAreaSide(a, edgeIndex, ev);
+      const updated = (this._floor().areas ?? []).find((candidate) => candidate.id === a.id);
+      const segments = rectAreaSideWallSegments(updated?.sideWalls?.[side]);
+      const selectedIndex = segments.findIndex(
+        (segment) => clickT >= segment.start - RECT_AREA_EPSILON && clickT <= segment.end + RECT_AREA_EPSILON
+      );
+      this._selection = [];
+      if (selectedIndex >= 0) {
+        this._selectedWallSegment = {
+          areaId: a.id,
+          side,
+          edgeIndex,
+          segmentIndex: selectedIndex,
+        };
+      }
+      return;
+    }
+    if (ev.shiftKey && hasWallOrDivider) {
+      this._splitRectAreaSide(a, edgeIndex, ev);
+      return;
+    }
+    if (ev.shiftKey) {
+      this._mergeRectAreaSide(a, edgeIndex);
+    }
+  }
+
+  private _edgeIntervalOnSideBoundary(
+    area: Area,
+    side: RectAreaSide,
+    edgeIndex: number
+  ): { start: number; end: number } | undefined {
+    const points = area.points;
+    const p = points[edgeIndex];
+    const next = points[(edgeIndex + 1) % points.length];
+    if (!p || !next) return undefined;
+
+    const sideBounds = rectAreaSideBoundarySegments(side, points);
+    if (!sideBounds.length) return undefined;
+
+    // top/bottom bounds run along x; left/right run along y — picking the
+    // axis up front lets the rest of this method read the same either way.
+    const horizontal = side === "top" || side === "bottom";
+    const boundLength = (bound: { x1: number; y1: number; x2: number; y2: number }): number =>
+      horizontal ? Math.abs(bound.x2 - bound.x1) : Math.abs(bound.y2 - bound.y1);
+
+    const totalLength = sideBounds.reduce((sum, bound) => sum + boundLength(bound), 0);
+    if (totalLength <= RECT_AREA_EPSILON) return undefined;
+
+    // This edge doesn't even run along `side`'s axis, so it can't be on any
+    // of its boundary segments.
+    const edgeAlongAxis = horizontal
+      ? Math.abs(p.y - next.y) <= RECT_AREA_EPSILON
+      : Math.abs(p.x - next.x) <= RECT_AREA_EPSILON;
+    if (!edgeAlongAxis) return undefined;
+
+    let cursor = 0;
+    for (const bound of sideBounds) {
+      const length = boundLength(bound);
+      if (length <= RECT_AREA_EPSILON) continue;
+
+      const onThisBound = horizontal
+        ? Math.abs(p.y - bound.y1) <= RECT_AREA_EPSILON && Math.abs(next.y - bound.y2) <= RECT_AREA_EPSILON
+        : Math.abs(p.x - bound.x1) <= RECT_AREA_EPSILON && Math.abs(next.x - bound.x2) <= RECT_AREA_EPSILON;
+      if (!onThisBound) {
+        cursor += length;
+        continue;
+      }
+
+      const edgeStart = horizontal ? Math.min(p.x, next.x) : Math.min(p.y, next.y);
+      const edgeEnd = horizontal ? Math.max(p.x, next.x) : Math.max(p.y, next.y);
+      const boundStart = horizontal ? Math.min(bound.x1, bound.x2) : Math.min(bound.y1, bound.y2);
+      const boundEnd = horizontal ? Math.max(bound.x1, bound.x2) : Math.max(bound.y1, bound.y2);
+      const overlapStart = Math.max(edgeStart, boundStart);
+      const overlapEnd = Math.min(edgeEnd, boundEnd);
+      if (overlapEnd - overlapStart > RECT_AREA_EPSILON) {
+        return {
+          start: (cursor + (overlapStart - boundStart)) / totalLength,
+          end: (cursor + (overlapEnd - boundStart)) / totalLength,
+        };
+      }
+
+      cursor += length;
+    }
+
+    return undefined;
+  }
+
+  private _rectAreaEdgeSideState(a: Area, edgeIndex: number): "wall" | "divider" | undefined {
+    const side = this._rectAreaEdgeSide(a, edgeIndex);
+    const interval = this._edgeIntervalOnSideBoundary(a, side, edgeIndex);
+    if (!interval) return undefined;
+
+    const segments = rectAreaSideWallSegments(a.sideWalls?.[side]);
+    const seg = segments.find((segment) => {
+      const start = Math.max(segment.start, interval.start);
+      const end = Math.min(segment.end, interval.end);
+      return end - start > RECT_AREA_EPSILON;
+    });
+    if (!seg || seg.state === "none") return undefined;
+    return seg.state;
+  }
+
+  private _rectAreaEdgeModifierClass(a: Area, edgeIndex: number): string {
+    return rectAreaEdgeModifierClass(a, edgeIndex, this._floor().areas ?? [], this._areaEdgeModifier ?? "");
+  }
+
+  private _rectAreaEdgeCursor(a: Area, edgeIndex: number, modifierClass: string): string {
+    return rectAreaEdgeCursor(a, edgeIndex, modifierClass);
+  }
+
+  private _renderAreaSel(a: Area, scopingId?: string, tint?: RoomTintPaint): TemplateResult {
     const selected = this._isSel("area", a.id);
     const scoping = a.id === scopingId;
     const pts = a.points.map((p) => `${p.x},${p.y}`).join(" ");
+    const sharedSides = (this._floor().areas ?? [])
+      .filter((other) => other.id !== a.id)
+      .flatMap((other) => rectAreaSharedSides(a.points, other.points).map((side) => ({ side, otherId: other.id })))
+      .filter(({ otherId }) => a.id.localeCompare(otherId) < 0);
     return svg`
       <g class="area-hit ${selected ? "selected" : ""} ${scoping ? "scoping" : ""}">
         ${scoping ? svg`<polygon points=${pts} class="area-scoping" />` : nothing}
-        ${renderArea(a)}
+        ${renderArea(a, undefined, tint)}
         <polygon points=${pts} class="area-hit-shape"
                  @pointerdown=${(e: PointerEvent) => this._startDrag(e, { kind: "area", id: a.id })} />
         ${selected ? svg`<polygon points=${pts} class="area-outline" />` : nothing}
+        ${sharedSides.map(({ side }) => {
+          const index = RECT_AREA_SIDES.indexOf(side);
+          const start = a.points[index]!;
+          const end = a.points[(index + 1) % a.points.length]!;
+          const mid = { x: (start.x + end.x) / 2, y: (start.y + end.y) / 2 };
+          const s = 8;
+          const d =
+            side === "top" || side === "bottom"
+              ? `M ${mid.x - s} ${mid.y - s} L ${mid.x + s} ${mid.y + s} M ${mid.x - s} ${mid.y + s} L ${mid.x + s} ${mid.y - s}`
+              : `M ${mid.x - s} ${mid.y + s} L ${mid.x + s} ${mid.y - s} M ${mid.x - s} ${mid.y - s} L ${mid.x + s} ${mid.y + s}`;
+          return svg`<path d=${d} class="area-shared-wall" />`;
+        })}
         ${
-          selected
-            ? a.points.map(
+          // Outline yes, vertex and edge handles no, for a pinned room — same
+          // reasoning as the wall's endpoints (issue #191): still visibly
+          // selected, with nothing on it that pretends to be draggable.
+          selected && !a.locked
+            ? [
+                ...a.points.map(
+                  (p, i) => svg`
+                    <circle cx=${p.x} cy=${p.y} r="7" class="handle"
+                            @pointerdown=${(e: PointerEvent) =>
+                              this._startDrag(e, { kind: "area", id: a.id }, undefined, i)} />`
+                ),
+                ...(isRectilinearArea(a.points)
+                  ? [
+                      ...a.points.map((p, i) => {
+                        const next = a.points[(i + 1) % a.points.length];
+                        if (Math.hypot(next.x - p.x, next.y - p.y) <= RECT_AREA_EPSILON) return nothing;
+                        const isHorizontal = Math.abs(p.y - next.y) < RECT_AREA_EPSILON;
+                        const cursorClass = isHorizontal ? "ns" : "ew";
+                        const modifierClass = this._rectAreaEdgeModifierClass(a, i);
+                        const cursor = this._rectAreaEdgeCursor(a, i, modifierClass);
+                        return svg`
+                          <line
+                            x1=${p.x} y1=${p.y} x2=${next.x} y2=${next.y}
+                            class=${["area-edge-hit", cursorClass, modifierClass].filter(Boolean).join(" ")}
+                            style=${`cursor: ${cursor};`}
+                            data-area-id=${a.id}
+                            data-edge-index=${i}
+                            data-edge-side=${this._rectAreaEdgeSide(a, i)}
+                            @pointerdown=${(e: PointerEvent) => {
+                              if (e.ctrlKey || e.metaKey || e.shiftKey) {
+                                this._clickRectAreaSide(e, a, i);
+                                return;
+                              }
+                              this._startDrag(e, { kind: "area", id: a.id }, undefined, undefined, i);
+                            }}
+                            @click=${(e: PointerEvent) => {
+                              this._clickRectAreaSide(e, a, i);
+                            }}
+                            @dblclick=${(e: PointerEvent) => {
+                              e.preventDefault();
+                              e.stopPropagation();
+                              this._toggleRectAreaSide(a, i, e);
+                            }} />`;
+                      }),
+                      ...a.points.map((p, i) => {
+                        const next = a.points[(i + 1) % a.points.length];
+                        if (Math.hypot(next.x - p.x, next.y - p.y) <= RECT_AREA_EPSILON) return nothing;
+                        const mid = { x: (p.x + next.x) / 2, y: (p.y + next.y) / 2 };
+                        const isHorizontal = Math.abs(p.y - next.y) < RECT_AREA_EPSILON;
+                        const side = this._rectAreaEdgeSide(a, i);
+                        const sideState = this._rectAreaEdgeSideState(a, i);
+                        const modifierClass = this._rectAreaEdgeModifierClass(a, i);
+                        const cursor = this._rectAreaEdgeCursor(a, i, modifierClass);
+                        return svg`
+                          <circle
+                            cx=${mid.x}
+                            cy=${mid.y}
+                            r="5"
+                            class=${[
+                              "handle",
+                              "area-edge-handle",
+                              isHorizontal ? "ns" : "ew",
+                              modifierClass,
+                              sideState ? "side-wall-toggle" : "",
+                              sideState ?? "",
+                            ]
+                              .filter(Boolean)
+                              .join(" ")}
+                            style=${`cursor: ${cursor};`}
+                            data-area-id=${a.id}
+                            data-edge-index=${i}
+                            data-edge-side=${this._rectAreaEdgeSide(a, i)}
+                            title=${sideState ? `Double-click to cycle this ${side} wall: ${sideState}` : `Double-click to add a wall on the ${side} side`}
+                            @pointerdown=${(e: PointerEvent) => {
+                              if (e.ctrlKey || e.metaKey || e.shiftKey) {
+                                this._clickRectAreaSide(e, a, i);
+                                return;
+                              }
+                              this._startDrag(e, { kind: "area", id: a.id }, undefined, undefined, i);
+                            }}
+                            @dblclick=${(e: PointerEvent) => {
+                              e.preventDefault();
+                              e.stopPropagation();
+                              this._toggleRectAreaSide(a, i, e);
+                            }} />`;
+                      }),
+                    ]
+                  : []),
+              ]
+            : nothing
+        }
+      </g>`;
+  }
+
+  private _renderRoofSel(r: Roof): TemplateResult {
+    const selected = this._isSel("roof", r.id);
+    const activeTool = this._tool === "roof";
+    const pts = r.points.map((p) => `${p.x},${p.y}`).join(" ");
+    const color = cssColorOr(r.color, "#8d6e63");
+    const fill = selected || activeTool ? color : "none";
+    const fillOpacity = selected || activeTool ? "0.35" : "0";
+    return svg`
+      <g class="roof-hit ${selected ? "selected" : ""}">
+        <polygon points=${pts} class="roof-shape" fill=${fill} fill-opacity=${fillOpacity} stroke=${color} stroke-width="1.5" stroke-dasharray="5,3" />
+        <polygon points=${pts} class="area-hit-shape"
+                 @pointerdown=${(e: PointerEvent) => this._startDrag(e, { kind: "roof", id: r.id })} />
+        ${selected ? svg`<polygon points=${pts} class="area-outline" />` : nothing}
+        ${
+          selected && !r.locked
+            ? r.points.map(
                 (p, i) => svg`
                   <circle cx=${p.x} cy=${p.y} r="7" class="handle"
                           @pointerdown=${(e: PointerEvent) =>
-                            this._startDrag(e, { kind: "area", id: a.id }, undefined, i)} />`
+                            this._startDrag(e, { kind: "roof", id: r.id }, undefined, i)} />`
               )
             : nothing
         }
@@ -4128,11 +7939,10 @@ export class FloorplanCardEditor extends LitElement {
   }
 
   /**
-   * The in-progress Area draft: committed vertices as dots, straight segments
-   * between them, and — while a live pointer position is known — a dashed
-   * "rubber band" segment from the last vertex to the cursor. Once 3+ points
-   * are down the starting vertex is drawn larger/hollow so it's visually
-   * obvious that clicking it closes the polygon (see `_onCanvasDown`).
+  * The in-progress Area draft: committed vertices as dots and straight
+  * segments between them. Once 3+ points are down the starting vertex is
+  * drawn larger/hollow so it's visually obvious that clicking it closes the
+  * polygon (see `_onCanvasDown`).
    */
   private _renderAreaDraft(): TemplateResult | typeof nothing {
     const draft = this._draftArea;
@@ -4194,7 +8004,7 @@ export class FloorplanCardEditor extends LitElement {
              transform:translate(-50%,-50%)
                        translate(calc(${n.x} * ${step}), calc(${n.y} * ${step}));
              --fp-active:${accent};"
-      title=${`${(st?.attributes?.friendly_name as string | undefined) ?? id} — shown on the card, tap it there to open the shutter`}
+      title=${`${entityNameText(this.hass, id) ?? id} — shown on the card, tap it there to open the shutter`}
     >
       <ha-icon icon=${icon} style="--mdc-icon-size:${overlayLength(
         SHUTTER_MARK_ICON_SIZE,
@@ -4229,7 +8039,7 @@ export class FloorplanCardEditor extends LitElement {
              transform:translate(-50%,-50%)
                        translate(calc(${n.x} * ${step}), calc(${n.y} * ${step}));
              --fp-active:${accent};"
-      title=${`${(st?.attributes?.friendly_name as string | undefined) ?? id} — shown on the card, tap it there to open its dialog`}
+      title=${`${entityNameText(this.hass, id) ?? id} — shown on the card, tap it there to open its dialog`}
     >
       <ha-icon icon=${icon} style="--mdc-icon-size:${overlayLength(
         SHUTTER_MARK_ICON_SIZE,
@@ -4258,24 +8068,49 @@ export class FloorplanCardEditor extends LitElement {
     // will actually render (state rules first, then the active colour).
     const rawValue = itemRawValue(it, st);
     const stateColor = cssColor(resolveStateColor(it.stateColor, rawValue));
-    // …and the same badge contents, so "Badge shows: Value" previews here too.
+    const labelColor = itemLabelColor(it, stateColor);
     const value = badgeContentOf(it) === "value" ? badgeValue(this.hass, it) : undefined;
+    // The picture the card would draw (issue #420), by the same rule, and the
+    // same icon fallback when it fails to load: a preview that disagrees with
+    // the card is worse than none.
+    const hass = this.hass;
+    const picture = badgePictureOf(it, st, hass?.hassUrl ? (p) => hass.hassUrl!(p) : undefined);
+    // The icon fill (issue #421), from the same reading as the card.
+    const fill = badgeFillFraction(it, rawValue);
     // The active colour — the one the user set, else the bulb's own colour
     // (issue #106). The canvas never previewed either, so setting "Active
     // color" changed nothing here and a coloured lamp would have looked plain;
     // both are the same one line, so both land together.
     const active = entityIsActive(it.entity, st?.state);
     const activeColor = active ? (cssColor(it.activeColor) ?? lightBadgePaint(st)) : undefined;
+    // Its counterpart (issue #228), previewed for the same reason: a field
+    // that changes nothing on the canvas reads as a field that does nothing.
+    //
+    // Offline stands down here exactly as it does on the card, and the reason
+    // is the same one: an entity that has dropped out is not active either, so
+    // without this a dead sensor previews in the loudest colour on the plan as
+    // though it were genuinely shut (issue #162). It also has to be the same
+    // *because* it is a preview — one that disagrees with the card is worse
+    // than none, since the plan gets tuned against a picture the dashboard
+    // will not draw. `hass` is guarded for the card's reason too: before the
+    // first states arrive every device reads as offline.
+    const offline = !!this.hass && itemIsOffline(it, st?.state);
+    const inactiveColor = active || offline ? undefined : cssColor(it.inactiveColor);
     // Ink that reads on whatever the badge ends up painted, same rule as the card.
-    const badgeInk = contrastText(stateColor ?? activeColor);
+    // Palette references resolved first, for the reason the card documents.
+    const badgeInk = contrastText(
+      resolvePaletteColor(stateColor ?? activeColor ?? inactiveColor, this._config?.palette)
+    );
     const rippleColor =
       it.rippleColor ?? stateColor ?? activeColor ?? SKIN_ACCENT;
     const rippleSize = it.rippleSize ?? DEFAULT_RIPPLE_SIZE;
+    const rippleDirection = it.rippleDirection ?? DEFAULT_RIPPLE_DIRECTION;
+    const rippleWidth = it.rippleWidth ?? DEFAULT_RIPPLE_WIDTH;
 
     // Live preview: the icon animates exactly when the card would animate it
     // (entity currently active), so the "Badge shows" dropdown shows its
     // effect without leaving the editor.
-    const anim = resolveIconAnimation(it, st?.state);
+    const anim = resolveIconAnimation(it, st?.state, st?.attributes);
     // Every measure the card expresses in canvas units, expressed the same way
     // here (issue #192) — the badge box, the value inside it, the glyph, the
     // ripple and the label below.
@@ -4285,20 +8120,37 @@ export class FloorplanCardEditor extends LitElement {
         ? "state-colored"
         : active
           ? "active-colored"
-          : ""}"
+          : inactiveColor
+            ? "inactive-colored"
+            : ""}"
       style="width:${box};height:${box};transform:rotate(${cssNumber(it.angle, 0)}deg);${
         stateColor ? `--fp-state:${stateColor};` : ""
       }${activeColor ? `--fp-active:${activeColor};` : ""}${
-        badgeInk ? `--fp-ink:${badgeInk};` : ""
-      }"
+        inactiveColor ? `--fp-inactive:${inactiveColor};` : ""
+      }${badgeInk ? `--fp-ink:${badgeInk};` : ""}"
     >
-      ${value
+      ${picture && !this._failedPictures.has(picture)
+        ? html`<img
+            class="badge-picture"
+            src=${picture}
+            alt=""
+            loading="lazy"
+            draggable="false"
+            @error=${() => {
+              if (this._failedPictures.has(picture)) return;
+              this._failedPictures.add(picture);
+              this.requestUpdate();
+            }}
+          />`
+        : value
         ? html`<span
             class="badge-value"
             style="font-size:${overlayLength(badgeValueSize(size, value), scale)};"
             >${value}</span
           >`
-        : html`<ha-icon
+        : fill !== undefined
+          ? renderBadgeFill(icon, fill, overlayLength(itemIconSize(size), scale), anim)
+          : html`<ha-icon
             class=${anim ? `anim-${anim}` : ""}
             icon=${icon}
             style="--mdc-icon-size:${overlayLength(itemIconSize(size), scale)};"
@@ -4308,10 +8160,10 @@ export class FloorplanCardEditor extends LitElement {
     // Editor always previews the ripple animated so its effect is visible.
     let visual: TemplateResult;
     if (display === "ripple") {
-      visual = renderRipple(true, rippleColor, rippleSize, 3, scale);
+      visual = renderRipple(true, rippleColor, rippleSize, rippleDirection, rippleWidth, 3, scale);
     } else if (display === "iconRipple") {
       visual = html`<div class="stack">
-        ${renderRipple(true, rippleColor, rippleSize, 3, scale)}
+        ${renderRipple(true, rippleColor, rippleSize, rippleDirection, rippleWidth, 3, scale)}
         <div class="stack-icon">${badge}</div>
       </div>`;
     } else {
@@ -4321,10 +8173,19 @@ export class FloorplanCardEditor extends LitElement {
     // "Only when active" devices are invisible on the card while idle (issue
     // #55). The editor must still show them — dimmed — or they could never be
     // found and edited again.
-    const hiddenOnCard = itemHiddenWhenInactive(it, st?.state);
+    const hiddenOnCard =
+      itemHiddenWhenInactive(it, st?.state, this.hass) || !isItemVisible(it, this.hass);
+    // An auto label shows the side this canvas measured for it (see
+    // _syncAutoLabels), `below` until it has been measured.
+    const position = labelPositionOf(it);
+    const autoKey = position === "auto" ? autoLabelKey(it) : undefined;
+    const labelSide: LabelSide =
+      autoKey === undefined ? (position as LabelSide) : this._autoSides.get(autoKey) ?? "below";
+    if (autoKey !== undefined && !this._hideLabels) this._autoLabelSig.push(`${autoKey}:${label.length}`);
     return html`
       <div
         class="edit-item ${selected ? "selected" : ""} ${hiddenOnCard ? "card-hidden" : ""}"
+        data-label-auto=${autoKey ?? nothing}
         style="left:${(it.x / c.width) * 100}%; top:${(it.y / c.height) * 100}%;"
         @pointerdown=${(e: PointerEvent) => this._onOverlayDown(e, { kind: "item", id: it.id })}
         @pointermove=${this._onOverlayMove}
@@ -4338,17 +8199,225 @@ export class FloorplanCardEditor extends LitElement {
              The Labels toolbar toggle hides either on dense plans (issue
              #52), and the size previews the card's labelSize (issue #59). -->
         ${this._hideLabels
-          ? nothing
-          : html`<span
-              class="ilabel ${cardLabel ? "live" : ""} ilabel-${labelPositionOf(it)}"
-              style="font-size:${overlayLength(
-                cardLabel || it.labelSize != null ? itemLabelSize(it.labelSize) : 11,
-                scale
-              )};${cardLabel && stateColor ? `color:${stateColor};` : ""}"
-              >${label}</span
-            >`}
+        ? nothing
+        : html`<span
+            class="ilabel ${cardLabel ? "live" : ""} ilabel-${labelSide}"
+            style="font-size:${overlayLength(
+              cardLabel || it.labelSize != null ? itemLabelSize(it.labelSize) : 11,
+              scale
+            )};${cardLabel && labelColor ? `color:${labelColor};` : ""}${cardLabel && it.labelBreak
+              ? "white-space:pre;text-align:center;"
+              : ""}"
+            >${label}</span
+          >`}
       </div>
     `;
+  }
+
+  /**
+   * The floor switcher, draggable on the canvas (issue #281) — "the most
+   * flexible solution would be to make this part freely movable, like a piece
+   * of furniture", and the maintainer's "lets start with full freedom".
+   *
+   * Deliberately **not** a {@link SelKind}. Every kind in that union names a
+   * per-floor array of things with ids, and the editor's machinery reads it
+   * that way throughout: snapshots, group drags, locking, duplicate, delete,
+   * the selection summary and its icon. The switcher is one card-level thing
+   * with no id, and none of those operations mean anything for it — adding a
+   * kind would have put a special case in each of them, which is a lot of
+   * places to be wrong in.
+   *
+   * So it carries its own small drag instead: three handlers and one field,
+   * touching nothing the selection model owns.
+   */
+  private _renderSwitcherHandle(c: FloorplanCardConfig): TemplateResult {
+    // (see switcherHandleHome for where an unplaced handle sits)
+    const w = cssNumber(c.width, DEFAULT_WIDTH);
+    const h = cssNumber(c.height, DEFAULT_HEIGHT);
+    const at = floorSwitcherAnchor(c) ?? switcherHandleHome(w, h);
+    const placed = !!floorSwitcherAnchor(c);
+    const floors = c.floors ?? [];
+    return html`
+      <div
+        class="switcher-handle floor-switcher ${floorSwitcherClasses(c)} ${this
+          ._switcherDrag
+          ? "dragging"
+          : ""} ${placed ? "" : "default"} ${this._tool === "select" ? "" : "passive"}"
+        style="left:${(at.x / w) * 100}%; top:${(at.y / h) * 100}%;"
+        title=${placed
+          ? "Drag to move the floor switcher"
+          : "Drag to move the floor switcher off the corner"}
+        @pointerdown=${this._onSwitcherDown}
+        @lostpointercapture=${this._onSwitcherCancel}
+      >
+        ${floors.map(
+          (f: Floor) => html`<span class="sh-btn floor-button ${f.id === this._activeFloorId ? "active" : ""}"
+            style=${cssColor(f.color) ? `--fp-floor-accent:${cssColor(f.color)};` : nothing}
+            >${f.short || f.name}</span
+          >`
+        )}
+      </div>
+    `;
+  }
+
+  private _onSwitcherDown = (ev: PointerEvent): void => {
+    if (this._tool !== "select") return;
+    // Primary button only, as `_onCanvasDown` requires. A right-button press
+    // reports `buttons === 2`, which the no-buttons guard below does not catch
+    // — so without this a right-drag repositioned the switcher instead of
+    // opening the context menu.
+    if (ev.button !== 0) return;
+    // One gesture at a time, the same gate every other pointer path honours.
+    // Without it a second touch could start this drag on top of a live element
+    // drag or marquee, and two touches on the handle could overwrite each
+    // other's rollback state.
+    if (this._gesturePointer !== null) return;
+    // Kept off the canvas: without this the pointerdown reaches the stage and
+    // starts a marquee behind the thing being dragged.
+    ev.stopPropagation();
+    // preventDefault suppresses native focusing, so move focus explicitly, the
+    // way `_onOverlayDown` does. It is not cosmetic here: the handle is not
+    // focusable, so focus would otherwise stay in whatever was focused before —
+    // and starting the drag from the X/Y fields left it in a text input, where
+    // `isTypingPath` rejects Escape and the drag could not be canceled at all.
+    ev.preventDefault();
+    this._canvasWrap?.focus({ preventScroll: true });
+    const handle = ev.currentTarget as Element;
+    // The editor's guarded helper, not the DOM method: setPointerCapture
+    // throws for a pointer that is not active, which a synthetic or
+    // re-targeted event can easily be.
+    this._switcherDrag = {
+      pointerId: ev.pointerId,
+      handle,
+      moved: false,
+      at: this._toVirtual(ev, false),
+      before: this._config,
+      priorFuture: this._future,
+    };
+    this._gesturePointer = ev.pointerId;
+    this._capturePointer(ev, handle);
+  };
+
+  private _onSwitcherMove = (ev: PointerEvent): void => {
+    const d = this._switcherDrag;
+    if (!d || d.pointerId !== ev.pointerId) return;
+    ev.stopPropagation();
+    // A move with nothing held means the release never reached us (alt-tab, a
+    // dialog taking the pointer). The other drags treat that as a cancel
+    // rather than letting the element chase the hovering cursor.
+    if (ev.buttons === 0) {
+      this._forgetSwitcherTouch(ev);
+      this._cancelGesture();
+      return;
+    }
+    const raw = this._toVirtual(ev, false);
+    // Below the slop a press is a click, not a drag. Without this the browser
+    // delivering a zero- or one-pixel move on an ordinary click would push
+    // history and write a position — which is exactly what the "a click does
+    // not place it" rule promises it will not do.
+    // `<=`, matching `_applyDrag` exactly: at precisely the slop this is a
+    // click everywhere else in the editor, and one control disagreeing about
+    // where a click stops being a click is the kind of difference nobody finds
+    // on purpose.
+    if (!d.moved && Math.hypot(raw.x - d.at.x, raw.y - d.at.y) <= DRAG_SLOP) return;
+    // History once per drag, not once per frame, so undo steps back over the
+    // whole move. The snapshot it pushes is the config as it stood before —
+    // which is what a rollback puts back, and removes from the stack.
+    if (!d.moved) {
+      d.priorHistory = this._history;
+      this._pushHistory();
+      d.moved = true;
+    }
+    // Local, not emitted. Every other drag in this editor writes to `_config`
+    // while it is live and emits once on release, and both halves matter: the
+    // host is spared a `config-changed` (and the card-stack re-render behind
+    // it) per frame, and — because nothing has been emitted — a rollback can
+    // put the old config back locally instead of emitting its way out.
+    this._switcherMoves.push(this._toVirtual(ev));
+  };
+
+  private _onSwitcherUp = (ev: PointerEvent): void => {
+    const d = this._switcherDrag;
+    if (!d || d.pointerId !== ev.pointerId) return;
+    // Stopped here, in the capture phase, so no target underneath — the canvas,
+    // a badge — also treats this release as the end of a gesture of its own.
+    ev.stopPropagation();
+    this._forgetSwitcherTouch(ev);
+    this._releasePointer(ev, d.handle);
+    // Land where the pointer was actually released. The last `pointermove` is
+    // not a safe stand-in: moves are coalesced, and a release can report a
+    // point no move ever did, so settling the queue alone would drop the
+    // switcher short of where it was let go. Only once the drag has moved —
+    // a press that never passed the slop is a click, and still places nothing.
+    // Settled while `_switcherDrag` is set, since the coalescer checks it.
+    if (d.moved) this._switcherMoves.push(this._toVirtual(ev));
+    this._switcherMoves.settle();
+    this._switcherDrag = undefined;
+    this._gesturePointer = null;
+    // `_emit`, not `_commit`: the history entry was pushed at first movement,
+    // and committing would push the finished position as a second one — so the
+    // first undo would restore the config you are already looking at.
+    //
+    // A press that never passed the slop emits nothing: it would otherwise pin
+    // the switcher to wherever the corner happened to be, turning a stray tap
+    // into an edit.
+    if (d.moved) this._emit(this._config);
+  };
+
+  /**
+   * A drag taken away rather than finished — a touch interrupted, a dialog
+   * stealing the pointer, capture lost, Escape.
+   *
+   * The work is in `_rollBackSwitcherDrag` so that `_cancelGesture` can call it
+   * too: routing every abort through the editor's one cancel path is what puts
+   * this gesture on the Escape cascade and the no-buttons guard without either
+   * of them having to know it exists.
+   */
+  private _onSwitcherCancel = (ev: PointerEvent): void => {
+    const d = this._switcherDrag;
+    if (!d || d.pointerId !== ev.pointerId) return;
+    ev.stopPropagation();
+    this._forgetSwitcherTouch(ev);
+    this._releasePointer(ev, d.handle);
+    this._rollBackSwitcherDrag();
+  };
+
+  /**
+   * Take the drag's finger out of the pinch bookkeeping.
+   *
+   * `_onWrapPointerDown` counts every touch that lands on the canvas, the
+   * switcher's included, and only `_onWrapPointerEnd` takes it out again. The
+   * drag's own listeners run first — on the shadow root, above `.canvas-wrap`
+   * — and stop the event, so that end handler never hears this finger lift.
+   * Left counted, the next single touch reads as a second finger and starts a
+   * pinch nobody is making. Called on every path that ends the drag's pointer,
+   * before the event is stopped from reaching the wrap.
+   */
+  private _forgetSwitcherTouch(ev: PointerEvent): void {
+    this._onWrapPointerEnd(ev);
+  }
+
+  /**
+   * Put the config back as it was before the switcher drag started.
+   *
+   * Nothing was emitted while it was live, so the host still holds the pre-drag
+   * config and restoring it locally spares a round trip. The undo stack and the
+   * redo stack are both put back as they stood before the first-movement push,
+   * so a canceled drag is a complete no-op — the same contract `_cancelGesture`
+   * keeps for an element drag.
+   */
+  private _rollBackSwitcherDrag(): void {
+    const d = this._switcherDrag;
+    if (!d) return;
+    // Whatever is queued is about to be replaced by the pre-drag config.
+    this._switcherMoves.cancel();
+    this._switcherDrag = undefined;
+    this._gesturePointer = null;
+    if (!d.moved) return;
+    if (d.priorHistory) this._history = d.priorHistory;
+    this._config = d.before;
+    this._watchedEntities = collectWatchedEntities(d.before);
+    this._future = d.priorFuture;
   }
 
   private _renderTextOverlay(
@@ -4369,32 +8438,45 @@ export class FloorplanCardEditor extends LitElement {
         @pointerup=${this._onOverlayUp}
         @pointercancel=${this._onPointerCancel}
       >
-        ${t.text || "…"}
+        ${textLabel(this.hass, t) || "…"}
+      </div>
+    `;
+  }
+
+  private _renderPanelOverlay(
+    p: FloorInfoPanel,
+    c: FloorplanCardConfig
+  ): TemplateResult {
+    const selected = this._isSel("panel", p.id);
+    const metricCount = p.metrics?.length ?? 0;
+    const accent = cssColorOr(p.color, "#00e5ff");
+    return html`
+      <div
+        class="edit-panel ${selected ? "selected" : ""}"
+        style="left:${(p.x / c.width) * 100}%; top:${(p.y / c.height) * 100}%; --fp-panel-accent:${accent};"
+        @pointerdown=${(e: PointerEvent) => this._onOverlayDown(e, { kind: "panel", id: p.id })}
+        @pointermove=${this._onOverlayMove}
+        @pointerup=${this._onOverlayUp}
+        @pointercancel=${this._onPointerCancel}
+      >
+        <div class="edit-panel-header">
+          <ha-icon icon="mdi:card-text-outline" class="edit-panel-icon"></ha-icon>
+          <span>${p.title || "Telemetry"}</span>
+        </div>
+        <div class="edit-panel-preview">
+          ${metricCount} ${metricCount === 1 ? "metric" : "metrics"} · ${p.style ?? "card"}
+        </div>
       </div>
     `;
   }
 
   private _renderPanel(): TemplateResult {
-    // Collapsed by default — page-level settings are touched rarely, and
-    // collapsing them keeps the Element editor close to the canvas.
     return html`
       <section class="panel">
-        <button
-          class="section-toggle"
-          aria-expanded=${this._projectOpen}
-          @click=${() => {
-            this._projectOpen = !this._projectOpen;
-          }}
-        >
-          <ha-icon icon=${this._projectOpen ? "mdi:chevron-down" : "mdi:chevron-right"}></ha-icon>
-          <span class="section-title-inline">Project</span>
-          ${this._projectOpen
-            ? nothing
-            : html`<span class="section-summary"
-                >${this._config.title || "Untitled"} · ${this._config.width}×${this._config.height}</span
-              >`}
-        </button>
-        ${this._projectOpen ? this._renderPanelBody() : nothing}
+        ${this._renderPagePicker(this._projectPages, true)}
+        <div id="project-settings-page" role="tabpanel" aria-labelledby=${`project-category-${this._projectPage}`}>
+          ${this._renderPanelBody()}
+        </div>
       </section>
     `;
   }
@@ -4418,6 +8500,10 @@ export class FloorplanCardEditor extends LitElement {
     const patch = (p: Record<string, unknown>) =>
       this._patchConfig(p as Partial<FloorplanCardConfig>);
     const display = projectDisplayForm(c);
+    const floorPatch = (p: Record<string, unknown>, live: boolean) => {
+      if (live) this._patchFloorLive(p as Partial<Floor>);
+      else this._commitFloor(p as Partial<Floor>);
+    };
     return html`
       <div class="rows panel-body">
         ${this._renderGroup(
@@ -4446,23 +8532,69 @@ export class FloorplanCardEditor extends LitElement {
             onLive: (background) => this._patchConfigLive({ background }),
             onCommit: (background) => this._patchConfig({ background }),
           }),
+          this._renderForm(projectRoomTintsForm(c), patch),
           this._renderForm(projectDeadSpaceForm(c), patch)
+        )}
+        ${this._renderGroup(
+          // Named colours (issue #265). Its own group rather than a row inside
+          // Look: it is a list that grows, and it is the one thing here that
+          // other panels reach back into.
+          "Named colors",
+          this._renderPalettePanel()
+        )}
+        ${this._renderGroup(
+          // Where the floor switcher sits (issue #281). Under Project because
+          // it is one control for the whole card, not a property of a floor —
+          // and next to the plan's own look, which is what it sits on.
+          "Floor switcher",
+          this._renderSwitcherPlacement()
+        )}
+        ${this._renderGroup(
+          // What the floor is, rather than what is drawn under it (issue
+          // #433). Same form as the floor image, sliced in two.
+          "Floor",
+          this._renderForm(
+            formSlice(floorImageForm(this._floor()), ["isOutdoor", "isSection", "sectionFacing", "level"]),
+            floorPatch
+          )
         )}
         ${this._renderGroup(
           // Per floor, not per project — but it is the floor's paper, so it
           // belongs beside the plan's own.
           "Floor image",
-          this._renderForm(floorImageForm(this._floor()), (p, live) => {
-            if (live) this._patchFloorLive(p as Partial<Floor>);
-            else this._commitFloor(p as Partial<Floor>);
-          })
+          this._renderForm(
+            formSlice(floorImageForm(this._floor()), [
+              "image",
+              "imageFit",
+              "imageOpacity",
+              "imageDark",
+              "imageInvertDark",
+            ]),
+            floorPatch
+          )
         )}
         ${this._renderGroup(
+          // Beside the floor image because it looks like one, but it is the
+          // opposite: tracing paper for the editor, never saved.
+          "Trace template",
+          this._renderTracePanel()
+        )}
+        ${this._renderGroup(
+          // External room scans parsed straight into editable walls and openings
+          // (issue #419). Beside Trace template because both start a plan from
+          // an existing source.
+          "Import scan",
+          this._renderScanImportPanel()
+        )}
+        ${
           // How the card is framed on the dashboard, as opposed to what is
           // drawn inside it. Set once for a surface and rarely touched again.
-          "Display",
-          this._renderForm(formSlice(display, ["rotation", "overlayScale", "compactHeader"]), patch)
-        )}
+          // One form, sliced into four headings (issue #433): fourteen fields
+          // in one run hid that the two "…on a screen" rotations qualify the
+          // one above them.
+          FloorplanCardEditor.DISPLAY_GROUPS.map(([title, names]) =>
+            this._renderGroup(title, this._renderForm(formSlice(display, names), patch)))
+        }
         ${this._renderGroup(
           // Light through the openings (issue #177) — where it comes from and
           // what it looks like where it lands.
@@ -4502,6 +8634,7 @@ export class FloorplanCardEditor extends LitElement {
           // under display, beside the card's rotation, which is not what it is
           // about.
           "Devices",
+          this._renderForm(projectReplayForm(c), patch),
           this._renderForm(formSlice(display, ["offlineStyle"]), patch),
           this._renderForm(projectPressForm(c), patch)
         )}
@@ -4524,6 +8657,345 @@ export class FloorplanCardEditor extends LitElement {
    * becoming a broken glyph on the plan. Nothing pasted is ever parsed as
    * markup; see `symbols.ts`.
    */
+  /**
+   * The plan's named colours (issue #265): *"I hate copying color hex codes
+   * across so many entities."*
+   *
+   * Names are stored, but what elements store is a `var()` built from the name
+   * (see `src/palette.ts`), so the two edits that could strand a reference are
+   * the ones this panel has to be careful about — and both are handled by
+   * rewriting the plan rather than by warning about it:
+   *
+   * - **Rename** rewrites every reference to the new name, so the link
+   *   survives. Blocked when the new name would collide with another entry,
+   *   since two entries sharing a slug means one of them silently stops
+   *   resolving.
+   * - **Delete** rewrites every reference to the literal colour the entry held.
+   *   A dangling `var()` is not a colour at all, so the alternative is elements
+   *   turning black the moment a name is removed. This way the plan looks
+   *   exactly the same afterwards and has simply lost the link.
+   */
+  private _renderPalettePanel(): TemplateResult {
+    const list = this._config.palette ?? [];
+    const commit = (next: PaletteColor[]) =>
+      this._patchConfig({ palette: next.length ? next : undefined });
+    const at = (i: number, part: Partial<PaletteColor>, live = false) => {
+      const next = list.map((p, j) => (j === i ? { ...p, ...part } : p));
+      if (live) this._patchConfigLive({ palette: next });
+      else this._patchConfig({ palette: next });
+    };
+
+    return html`
+      <div class="row col palette-panel">
+        ${list.length
+          ? nothing
+          : html`<span class="hint"
+              >Name a color here and every color field on the plan can point at it.</span
+            >`}
+        ${list.map(
+          (p, i) => html`
+            <div class="row wide palette-row">
+              <input
+                type="text"
+                class="palette-name"
+                placeholder="Warm"
+                .value=${p.name ?? ""}
+                @change=${(e: Event) =>
+                  this._renamePaletteColor(i, e.target as HTMLInputElement)}
+              />
+              <input
+                type="color"
+                .value=${this._swatchValue(p.color, "#ff8800")}
+                @input=${(e: Event) => at(i, { color: (e.target as HTMLInputElement).value }, true)}
+              />
+              <input
+                type="text"
+                class="palette-color"
+                placeholder="#ff8800"
+                .value=${p.color ?? ""}
+                @change=${(e: Event) =>
+                  this._recolorPaletteColor(i, e.target as HTMLInputElement)}
+              />
+              <button
+                class="rule-remove"
+                aria-label="Remove color"
+                title="Remove this color; anything using it keeps the color it has now"
+                @click=${() => this._removePaletteColor(i)}
+              >
+                <ha-icon icon="mdi:close"></ha-icon>
+              </button>
+            </div>
+          `
+        )}
+        ${this._paletteError ? html`<div class="symbol-error">${this._paletteError}</div>` : nothing}
+        ${list.length >= MAX_PALETTE
+          ? nothing
+          : html`<div class="row wide state-color-add">
+              <button
+                @click=${() => {
+                  this._paletteError = "";
+                  commit([...list, { name: this._nextPaletteName(list), color: "#ff8800" }]);
+                }}
+              >
+                <ha-icon icon="mdi:plus"></ha-icon>Add color
+              </button>
+            </div>`}
+      </div>
+    `;
+  }
+
+  /** "Color 1", "Color 2", … — the first number no entry is already using. */
+  private _nextPaletteName(list: readonly PaletteColor[]): string {
+    const taken = new Set(list.map((p) => paletteSlug(p.name)));
+    for (let n = 1; ; n++) {
+      const name = `Color ${n}`;
+      if (!taken.has(paletteSlug(name))) return name;
+    }
+  }
+
+  /**
+   * Takes the input rather than its value so a refused rename can put the old
+   * name back. Lit will not do it: the config is unchanged, so the binding sees
+   * the same value it last wrote and skips the DOM, leaving the box showing a
+   * name the plan does not have.
+   */
+  private _renamePaletteColor(i: number, input: HTMLInputElement): void {
+    const list = this._config.palette ?? [];
+    const entry = list[i];
+    if (!entry) return;
+    // Trimmed before anything else reads it. `paletteSlug` trims, so " Warm "
+    // and "Warm" are the same colour and nothing would be rewritten — but the
+    // untrimmed spelling would still be stored, and `paletteEntries` trims for
+    // display, so the palette panel would show a label none of the dropdowns do.
+    const name = input.value.trim();
+    const from = paletteSlug(entry.name);
+    const to = paletteSlug(name);
+    if (from === to) {
+      // Same colour, different spelling ("Warm" → "warm"). Nothing to rewrite.
+      this._paletteError = "";
+      if (name === (entry.name ?? "")) {
+        // Only surrounding whitespace changed, so the config will not, and Lit
+        // has no reason to re-render the field just typed into. Put it back, the
+        // same way a refused rename does.
+        input.value = name;
+        return;
+      }
+      this._patchConfig({ palette: list.map((p, j) => (j === i ? { ...p, name } : p)) });
+      return;
+    }
+    if (to && list.some((p, j) => j !== i && paletteSlug(p.name) === to)) {
+      // Two entries with one slug means one of them stops resolving, and which
+      // one is an accident of ordering. Refuse rather than silently pick.
+      this._paletteError = `Another color is already called “${name}”.`;
+      input.value = entry.name ?? "";
+      return;
+    }
+    this._paletteError = "";
+    const renamed = list.map((p, j) => (j === i ? { ...p, name } : p));
+    const config = { ...this._config, palette: renamed };
+    this._patchConfig(
+      // Same shadowing caveat as delete: if another entry still declares the old
+      // slug, its references are none of this rename's business.
+      this._slugStillResolves(from, config)
+        ? config
+        : // An empty new name leaves the entry unusable, so its references have
+          // nothing to point at — freeze them at the colour, as a delete does.
+          rewritePaletteRefs(config, from, to ? paletteRef(name) : entry.color)
+    );
+  }
+
+  /**
+   * The colour half of a palette row.
+   *
+   * Guarded like the name half, and for the same reason. An empty or invalid
+   * colour drops the entry from `paletteEntries`, so `paletteStyle` stops
+   * declaring its property and every reference to it dangles — which is not a
+   * fallback, it is black. That is the same damage deleting the entry does, but
+   * reached without a rewrite, without an error, and with the row still sitting
+   * there looking live. Refuse it and put the field back instead; the way out
+   * is the remove button, which freezes the references properly.
+   */
+  private _recolorPaletteColor(i: number, input: HTMLInputElement): void {
+    const list = this._config.palette ?? [];
+    const entry = list[i];
+    if (!entry) return;
+    const color = input.value.trim();
+    if (!cssColor(color)) {
+      this._paletteError = color
+        ? `“${color}” is not a color the card can use.`
+        : "A named color needs a color. Use the remove button to take the name away.";
+      input.value = entry.color ?? "";
+      return;
+    }
+    this._paletteError = "";
+    this._patchConfig({ palette: list.map((p, j) => (j === i ? { ...p, color } : p)) });
+  }
+
+  private _removePaletteColor(i: number): void {
+    const list = this._config.palette ?? [];
+    const entry = list[i];
+    if (!entry) return;
+    this._paletteError = "";
+    const next = list.filter((_, j) => j !== i);
+    const config = { ...this._config, palette: next.length ? next : undefined };
+    // Only freeze the references if the name they point at is actually gone.
+    // Two entries may share a slug — `paletteEntries` keeps the first and
+    // shadows the rest — so deleting the shadowed one leaves the property still
+    // declared by its twin. Rewriting then, references that belong to the
+    // survivor would be frozen at the *deleted* entry's colour: the plan
+    // repaints wrong and a live link is cut, with nothing said about it.
+    this._patchConfig(
+      this._slugStillResolves(paletteSlug(entry.name), config)
+        ? config
+        : rewritePaletteRefs(config, paletteSlug(entry.name), entry.color)
+    );
+  }
+
+  /** Whether a slug is still declared by the palette in `config`. */
+  private _slugStillResolves(slug: string, config: FloorplanCardConfig): boolean {
+    if (!slug) return false;
+    return paletteEntries(config.palette).some((p) => paletteSlug(p.name) === slug);
+  }
+
+  /**
+   * Says where the switcher is and offers the way back (issue #281).
+   *
+   * Placing is a drag on the canvas, so this is not a second way to set the
+   * position — it is the half a drag cannot express: returning to the corner.
+   * Without it, dropping the switcher once would be irreversible except by
+   * hand-editing YAML.
+   */
+  private _renderSwitcherPlacement(): TemplateResult {
+    const at = floorSwitcherAnchor(this._config);
+    const floors = this._config.floors ?? [];
+    const w = cssNumber(this._config.width, DEFAULT_WIDTH);
+    const h = cssNumber(this._config.height, DEFAULT_HEIGHT);
+    return html`
+      <!-- Appearance only matters once there is a switcher to see; a
+           one-floor plan would store a choice with no visible result. -->
+      ${floors.length > 1 || floors.some((f) => floorSummaryShown(f, this._config.floorSummary))
+        ? html`
+          <div class="row">
+            <label for="floor-switcher-style">Style</label>
+            <select id="floor-switcher-style" .value=${this._config.floorSwitcher?.style ?? "default"}
+              @change=${(e: Event) => this._patchSwitcher({
+                style: (e.target as HTMLSelectElement).value as "default" | "buttons",
+              })}>
+              <option value="default">Classic</option>
+              <option value="buttons">Dashboard buttons</option>
+            </select>
+          </div>
+          <div class="row">
+            <label for="floor-switcher-layout">Layout</label>
+            <select id="floor-switcher-layout" .value=${this._config.floorSwitcher?.layout ?? "auto"}
+              @change=${(e: Event) => this._patchSwitcher({
+                layout: (e.target as HTMLSelectElement).value as "auto" | "horizontal" | "vertical",
+              })}>
+              <option value="auto">Automatic</option>
+              <option value="horizontal">Horizontal</option>
+              <option value="vertical">Vertical</option>
+            </select>
+          </div>`
+        : nothing}
+      <div class="row col">
+        <label>Position</label>
+        ${floors.length > 1 || floors.some((f) => floorSummaryShown(f, this._config.floorSummary))
+          ? html`<span class="hint"
+                >${at
+                  ? "Drag it on the canvas, or type the point here."
+                  : "In the plan's top-right corner. Drag it on the canvas, or type a point here."}</span
+              >
+              <!-- Coordinates as well as the drag, because the drag is the only
+                   way to place it and a pointer is not the only way people
+                   work: the handle takes no keyboard, so without these there
+                   would be no keyboard path to the feature at all. They are
+                   also the precise option, for a plan being nudged a few units
+                   rather than aimed by eye. -->
+              <div class="row wide">
+                <!-- The visible <label>s are siblings rather than wrappers, so
+                     they name nothing as far as assistive tech is concerned:
+                     a screen reader would announce two unlabelled spinbuttons
+                     and leave you to guess which is which. The aria-label is
+                     what carries the name, and says the unit as well, since
+                     "X" alone does not tell you these are canvas units. -->
+                <label aria-hidden="true">X</label>
+                <!-- The exact stored number, not a rounded one. With Snap off
+                     (or a hand-written config) an anchor is legitimately
+                     fractional, and a field that showed 12 for a stored 12.4
+                     would be lying about where the switcher is — then rewrite
+                     it to 13 the moment anyone touched the spinner. These are
+                     meant to be the precise way to place it. Hence step="any"
+                     as well: a number input defaults to whole steps, which
+                     marks a stored 60.4 invalid and lets the spinner snap it. -->
+                <input
+                  type="number"
+                  step="any"
+                  aria-label="Floor switcher X, in canvas units"
+                  .value=${at ? String(at.x) : ""}
+                  placeholder=${Math.round(switcherHandleHome(w, h).x)}
+                  @change=${(e: Event) => this._setSwitcherCoord("x", (e.target as HTMLInputElement).value)}
+                />
+                <label aria-hidden="true">Y</label>
+                <input
+                  type="number"
+                  step="any"
+                  aria-label="Floor switcher Y, in canvas units"
+                  .value=${at ? String(at.y) : ""}
+                  placeholder=${Math.round(switcherHandleHome(w, h).y)}
+                  @change=${(e: Event) => this._setSwitcherCoord("y", (e.target as HTMLInputElement).value)}
+                />
+              </div>
+              ${at
+                ? html`<div class="row wide">
+                    <button @click=${() => this._patchSwitcher({ x: undefined, y: undefined })}>
+                      Back to the corner
+                    </button>
+                  </div>`
+                : nothing}`
+          : html`<span class="hint"
+              >A plan with one floor draws no switcher unless floor summary is enabled. Add a second floor or enable floor summary and it appears
+              here.</span
+            >`}
+      </div>
+    `;
+  }
+
+  /** Update appearance or placement without dropping the other settings. */
+  private _patchSwitcher(patch: NonNullable<FloorplanCardConfig["floorSwitcher"]>): void {
+    // A hand-written non-object (`floorSwitcher: "top-right"`) is invalid, and
+    // spreading a string would save it back as character-indexed keys.
+    const current = this._config.floorSwitcher;
+    const base = current && typeof current === "object" && !Array.isArray(current) ? current : {};
+    const next = { ...base, ...patch };
+    if (next.style === "default") delete next.style;
+    if (next.layout === "auto") delete next.layout;
+    const entries = Object.entries(next).filter(([, value]) => value !== undefined);
+    this._patchConfig({ floorSwitcher: entries.length ? Object.fromEntries(entries) : undefined });
+  }
+
+  /**
+   * Set one coordinate from the panel's number fields.
+   *
+   * Typing into one of them while the switcher is still in its default corner
+   * has to place it, which means inventing the other half — and the only
+   * honest answer is where the handle is actually drawn, since that is what
+   * the field's placeholder has been showing.
+   *
+   * An emptied field clears both coordinates while preserving appearance.
+   * `floorSwitcherAnchor` requires a complete position at the other end.
+   */
+  private _setSwitcherCoord(axis: "x" | "y", raw: string): void {
+    const n = Number(raw);
+    if (raw.trim() === "" || !Number.isFinite(n)) {
+      this._patchSwitcher({ x: undefined, y: undefined });
+      return;
+    }
+    const w = cssNumber(this._config.width, DEFAULT_WIDTH);
+    const h = cssNumber(this._config.height, DEFAULT_HEIGHT);
+    const base = floorSwitcherAnchor(this._config) ?? switcherHandleHome(w, h);
+    this._patchSwitcher({ ...base, [axis]: n });
+  }
+
   private _renderSymbolsPanel(): TemplateResult {
     const own = Object.keys(this._config.symbols ?? {});
     return html`
@@ -4563,7 +9035,7 @@ export class FloorplanCardEditor extends LitElement {
             Add symbol
           </button>
           <a
-            href="https://github.com/nicosandller/easy-floorplan/blob/main/furniture/README.md"
+            href="https://github.com/irori-org/easy-floorplan/blob/main/furniture/README.md"
             target="_blank"
             rel="noreferrer"
             >How to draw one</a
@@ -4601,8 +9073,7 @@ export class FloorplanCardEditor extends LitElement {
   }
 
   /**
-   * Editor fields for the currently-selected element, rendered in the Element
-   * section below the canvas (docked beside it in fullscreen). Returns nothing
+   * Fields for the selected object and settings category. Returns nothing
    * when the selection isn't exactly one element — multi-select and
    * empty-select states are handled by the Element header itself.
    */
@@ -4624,10 +9095,21 @@ export class FloorplanCardEditor extends LitElement {
           const dc = entity
             ? (this.hass?.states[entity]?.attributes?.device_class as string | undefined)
             : undefined;
-          patch = { ...patch, ...(dc ? openingFromDeviceClass(dc) : {}) };
+          // …but never over a skylight, which is why this goes through
+          // `openingDeviceClassPatch` rather than asking the device class
+          // directly: that function owns the exception, and owning it
+          // somewhere reachable is what makes it testable.
+          patch = { ...patch, ...openingDeviceClassPatch(o, dc) };
         }
         this._applyElementPatch("opening", o.id, patch, live);
       };
+      const roofsOver = this._roofsOverPoint(o.x, o.y);
+      if (this._selectionPage === "properties") return html`
+        ${this._renderEssentialForm(spec, ["length", "width", "angle", "ceilingHeight"], apply)}
+        ${this._renderEssentialForm(spec, FloorplanCardEditor.OPENING_GROUPS[0][1].filter((name) =>
+          !["length", "width", "angle", "ceilingHeight"].includes(name)), apply)}
+        ${this._renderRoofChips(roofsOver)}
+      `;
       /** A group, skipped when this opening has none of its fields. */
       const group = (title: string, names: readonly string[], ...extra: unknown[]) => {
         const slice = formSlice(spec, names);
@@ -4635,20 +9117,46 @@ export class FloorplanCardEditor extends LitElement {
         return this._renderGroup(title, this._renderForm(slice, apply), ...extra);
       };
       return html`
-        ${FloorplanCardEditor.OPENING_GROUPS.map(([title, names]) =>
+        ${this._selectionPage === "actions" && !spec.fields.some((field) => "ui_action" in field.selector)
+          ? html`<div class="unbound-actions">
+              <p class="hint">Connect a sensor or cover to give this opening tap, hold and double-tap actions.</p>
+              <button @click=${() => this._choosePage("sensors")}>Choose a sensor</button>
+            </div>`
+          : nothing}
+        ${FloorplanCardEditor.OPENING_GROUPS.filter(([title]) => title !== "Shape").map(([title, names]) =>
           title === "Color"
             ? group(
                 title,
                 names,
-                o.entity
-                  ? this._renderColorRow({
-                      label: "Active color",
+                (o.type === "window" || o.type === "door") ? this._renderColorRow({
+                  label: "Frame and glazing bars",
+                  title: "Frame and glazing-bar color in 3D",
+                  value: o.frameColor,
+                  swatch: "#e2e8ed",
+                  placeholder: "(light frame)",
+                  onLive: (frameColor) => this._updateOpeningLive(o.id, { frameColor }),
+                  onCommit: (frameColor) => this._updateOpening(o.id, { frameColor }),
+                }) : nothing,
+                // Both colours paint the leaf, and a passage has none.
+                o.entity && !openingIsPassage(o)
+                  ? html`${this._renderColorRow({
+                      label: "Open color",
+                      title: "Leaf, sash and swing arc while this opening is open",
                       value: o.activeColor,
                       swatch: "#03a9f4",
                       placeholder: "(primary)",
                       onLive: (activeColor) => this._updateOpeningLive(o.id, { activeColor }),
                       onCommit: (activeColor) => this._updateOpening(o.id, { activeColor }),
-                    })
+                    })}
+                    ${this._renderColorRow({
+                      label: "Closed color",
+                      title: "Leaf, sash and swing arc while it is closed — the jambs stay the wall's color",
+                      value: o.inactiveColor,
+                      swatch: "#c62828",
+                      placeholder: "(wall)",
+                      onLive: (inactiveColor) => this._updateOpeningLive(o.id, { inactiveColor }),
+                      onCommit: (inactiveColor) => this._updateOpening(o.id, { inactiveColor }),
+                    })}`
                   : nothing
               )
             : title === "Shutter"
@@ -4690,9 +9198,7 @@ export class FloorplanCardEditor extends LitElement {
       // What the badge is reading right now, so the "Badge reads" row can open
       // on it rather than on a guess (issue #136). Same "resolve off hass at
       // the call site" arrangement as deviceClass above.
-      const friendly = (id?: string) =>
-        (id ? (this.hass?.states[id]?.attributes?.friendly_name as string | undefined) : undefined) ??
-        id;
+      const friendly = (id?: string) => entityNameText(this.hass, id) ?? id;
       const badgeSource = {
         source: badgeReading(this.hass, it)?.source ?? "primary",
         primaryLabel: friendly(it.entity),
@@ -4711,25 +9217,56 @@ export class FloorplanCardEditor extends LitElement {
         }
         this._applyElementPatch("item", it.id, patch, live);
       };
-      const effects = itemEffectsForm(it, deviceClass);
+      const roofsOver = this._roofsOverPoint(it.x, it.y);
+      if (this._selectionPage === "properties") return html`
+        ${this._renderEssentialForm(itemEntityForm(it, areaEntities), ["entity"], apply)}
+        ${this._renderEssentialForm(itemIdentityForm(it), ["name", "showName"], apply)}
+        ${this._renderEssentialForm(itemShowStateForm(it), ["showState"], apply)}
+        ${this._renderEssentialForm(itemBadgeForm(it, undefined, this._config.overlayScale), ["size", "angle", "elevationFrom"], apply)}
+        ${this._renderItemIconRow(it)}
+        ${this._renderRoofChips(roofsOver)}
+      `;
+      const entityState = it.entity ? this.hass?.states[it.entity] : undefined;
+      const effects = itemEffectsForm(it, deviceClass, entityState, this._config.overlayScale);
       return html`
-        ${this._renderGroup("Identity", this._renderForm(itemIdentityForm(it), apply))}
         ${this._renderGroup(
           "What it reads",
           // Entity, its attribute, whether its own state shows, then every
           // other entity — the order the label prints them in (issue #180).
-          this._renderForm(itemEntityForm(it, areaEntities), apply),
-          this._renderForm(itemShowStateForm(it), apply),
+          this._renderForm(formSlice(itemEntityForm(it, areaEntities), ["attribute"]), apply),
           this._renderItemReadings(it)
         )}
         ${itemHasLabel(it)
-          ? // Nothing to place or size while the device draws no label at all.
-            this._renderGroup("Label", this._renderForm(itemLabelForm(it), apply))
+          ? this._renderGroup(
+              "Label",
+              this._renderForm(itemLabelForm(it, this._config.overlayScale), apply),
+              it.disableLabelColor && it.useCustomLabelColor
+                ? this._renderColorRow({
+                    label: "Custom color",
+                    value: it.labelCustomColor,
+                    swatch: "#ffffff",
+                    placeholder: "e.g. #ff0000 or red",
+                    onLive: (labelCustomColor) => this._updateItemLive(it.id, { labelCustomColor }),
+                    onCommit: (labelCustomColor) => this._updateItem(it.id, { labelCustomColor }),
+                  })
+                : nothing
+            )
           : nothing}
         ${this._renderGroup(
           "Badge",
-          this._renderForm(itemBadgeForm(it, badgeSource), apply),
-          this._renderItemIconRow(it)
+          this._renderForm(
+            formSlice(
+              // Fill is offered only on a numeric reading (issue #421).
+              itemBadgeForm(
+                it,
+                badgeSource,
+                this._config.overlayScale,
+                badgeFillFraction({ fill: true }, itemRawValue(it, it.entity ? this.hass?.states[it.entity] : undefined)) !== undefined
+              ),
+              ["badgeMode", "picture", "badgeEntity", "badgeDecimals", "fill", "fillMin", "fillMax"]
+            ),
+            apply
+          )
         )}
         ${this._renderGroup(
           "Color",
@@ -4738,17 +9275,27 @@ export class FloorplanCardEditor extends LitElement {
               // both invites setting one and seeing the other. Say which one is
               // in charge instead of leaving a dead control on screen.
               html`<p class="hint rule-note">
-                Colored by the state rules below — they replace the active color.
+                Colored by the state rules below — they replace the active and inactive colors.
               </p>`
-            : this._renderColorRow({
+            : html`${this._renderColorRow({
                 label: "Active color",
-                title: "Badge color while this device is on (issue #79)",
+                title: "Badge color while this device is on",
                 value: it.activeColor,
                 swatch: "#fdd835",
                 placeholder: "(theme)",
                 onLive: (activeColor) => this._updateItemLive(it.id, { activeColor }),
                 onCommit: (activeColor) => this._updateItem(it.id, { activeColor }),
-              }),
+              })}
+              ${this._renderColorRow({
+                label: "Inactive color",
+                title:
+                  "Badge color while this device is off — closed, locked or docked, whichever this entity says",
+                value: it.inactiveColor,
+                swatch: "#c62828",
+                placeholder: "(theme)",
+                onLive: (inactiveColor) => this._updateItemLive(it.id, { inactiveColor }),
+                onCommit: (inactiveColor) => this._updateItem(it.id, { inactiveColor }),
+              })}`,
           this._renderStateColorRules(
             it.stateColor,
             (stateColor) => this._updateItem(it.id, { stateColor }),
@@ -4775,12 +9322,9 @@ export class FloorplanCardEditor extends LitElement {
                 : nothing
             )
           : nothing}
-        ${this._renderGroup("Behaviour", this._renderForm(itemBehaviourForm(it), apply))}
-        ${this._renderGroup("Visibility", this._renderForm(itemGroup7aForm(it), apply))}
-        ${this._renderGroup(
-          "Room tracking",
-          this._renderForm(itemRoomForm(it), apply)
-        )}
+        ${this._renderGroup("Behavior", this._renderForm(itemBehaviourForm(it), apply))}
+        ${this._renderGroup("Visibility", html`${this._renderForm(itemGroup7aForm(it), apply)}${this._renderItemVisibility(it)}`)}
+        ${this._renderGroup("Room tracking", this._renderForm(itemRoomForm(it), apply))}
       `;
     }
 
@@ -4788,7 +9332,7 @@ export class FloorplanCardEditor extends LitElement {
       const t = this._floor().texts.find((x) => x.id === sel.id);
       if (!t) return html`${nothing}`;
       return html`
-        ${this._renderForm(textForm(t), (patch, live) =>
+        ${this._renderEssentialForm(textForm(t, this._areaEntitiesAt(t.x, t.y), this._config.overlayScale), ["text", "entity", "attribute", "size", "angle"], (patch, live) =>
           this._applyElementPatch("text", t.id, patch, live)
         )}
         ${this._renderColorRow({
@@ -4802,44 +9346,52 @@ export class FloorplanCardEditor extends LitElement {
       `;
     }
 
+    if (sel.kind === "panel") {
+      const p = floorPanels(this._floor()).find((x) => x.id === sel.id);
+      if (!p) return html`${nothing}`;
+      return this._renderPanelInspector(p);
+    }
+
     if (sel.kind === "furniture") {
       const f = this._floor().furniture.find((x) => x.id === sel.id);
       if (!f) return html`${nothing}`;
-      const fSpec = furnitureForm(f, this._areaEntitiesAt(f.x, f.y), this._symbols());
+      const fSpec = furnitureForm(f, this._areaEntitiesAt(f.x, f.y), this._symbols(), getFloors(this._config),
+        this._config.furniture3d === true);
       const fApply = (patch: Record<string, unknown>, live: boolean) =>
         this._applyElementPatch("furniture", f.id, patch, live);
+      const roofsOver = this._roofsOverPoint(f.x, f.y);
+      if (this._selectionPage === "properties") return html`
+        ${this._renderEssentialForm(fSpec, ["w", "h", "height3d", "elevationFrom", "angle", ...(f.type === "stairs" ? ["goToFloor"] : []), "hand"], fApply)}
+        ${this._renderColorRow({
+          label: "Color", value: f.color, swatch: "#9e9e9e", placeholder: "Default",
+          onLive: (color) => this._updateFurnitureLive(f.id, { color }),
+          onCommit: (color) => this._updateFurniture(f.id, { color }),
+        })}
+        <div class="secondary-property">${this._renderEssentialForm(fSpec, ["type"], fApply)}</div>
+        ${this._renderRoofChips(roofsOver)}
+      `;
       return html`
-        ${FloorplanCardEditor.FURNITURE_GROUPS.map(([title, names]) =>
-          this._renderGroup(title, this._renderForm(formSlice(fSpec, names), fApply))
+        ${FloorplanCardEditor.FURNITURE_GROUPS.filter(([title]) => title !== "Shape").map(([title, names]) =>
+          this._renderGroup(title, this._renderForm(formSlice(fSpec, names.filter((name) => name !== "goToFloor" || f.type !== "stairs")), fApply))
         )}
-        ${this._renderGroup(
+        ${f.entity ? this._renderGroup(
           "Color",
-          this._renderColorRow({
-          label: "Color",
-          value: f.color,
-          swatch: "#9e9e9e",
-          placeholder: "(gray)",
-            onLive: (color) => this._updateFurnitureLive(f.id, { color }),
-            onCommit: (color) => this._updateFurniture(f.id, { color }),
-          }),
-          // Without an entity there is nothing to condition a colour on.
-          f.entity
-            ? html`
-                ${this._renderColorRow({
-                  label: "Active color",
-                  title: "Color while the entity is on",
-                  value: f.activeColor,
-                  swatch: "#03a9f4",
-                  placeholder: "(no change)",
-                  onLive: (activeColor) => this._updateFurnitureLive(f.id, { activeColor }),
-                  onCommit: (activeColor) => this._updateFurniture(f.id, { activeColor }),
-                })}
-                ${this._renderStateColorRules(f.stateColor, (stateColor) =>
-                  this._updateFurniture(f.id, { stateColor })
-                )}
-              `
-            : nothing
-        )}
+          html`
+            ${this._renderColorRow({
+              label: "Active color",
+              title: "Color while the entity is on",
+              value: f.activeColor,
+              swatch: "#03a9f4",
+              placeholder: "(no change)",
+              onLive: (activeColor) => this._updateFurnitureLive(f.id, { activeColor }),
+              onCommit: (activeColor) => this._updateFurniture(f.id, { activeColor }),
+            })}
+            ${this._renderStateColorRules(f.stateColor, (stateColor) =>
+              this._updateFurniture(f.id, { stateColor })
+            )}
+          `
+        ) : nothing}
+        ${this._renderGroup("Visibility", this._renderFurnitureVisibility(f))}
       `;
     }
 
@@ -4848,67 +9400,69 @@ export class FloorplanCardEditor extends LitElement {
       if (!a) return html`${nothing}`;
       const haAreas = haAreasOf(this.hass);
       const pendingEntities = a.haArea ? this._pendingAreaEntities(a) : [];
-      const aSpec = areaForm(a);
+      const aSpec = areaForm(a, this._config.overlayScale);
       const aApply = (patch: Record<string, unknown>, live: boolean) =>
         this._applyElementPatch("area", a.id, patch, live);
+      const roofsOver = this._roofsOverArea(a);
+      if (this._selectionPage === "properties") return html`
+        ${this._renderEssentialForm(areaNameForm(a, haAreas.map((ha) => ha.name)), ["name"], (patch, live) =>
+          this._applyElementPatch("area", a.id, areaNamePatch(patch, haAreas), live))}
+        ${this._renderAreaLinkRow(a, haAreas)}
+        ${this._renderEssentialForm(aSpec, ["zoneKind", "showName", "labelSize", "opacity"], aApply)}
+        ${this._renderColorRow({
+          label: "Fill color", value: a.color, swatch: "#03a9f4", placeholder: "Default",
+          onLive: (color) => this._updateAreaLive(a.id, { color }),
+          onCommit: (color) => this._updateArea(a.id, { color }),
+        })}
+        ${this._renderRoofChips(roofsOver, "Roofs above this room:")}
+        <div class="row wide">
+          <button class="secondary" @click=${() => this._createRoofFromArea(a)}>
+            <ha-icon icon="mdi:home-outline"></ha-icon> Create roof from room
+          </button>
+        </div>
+      `;
       return html`
-        ${this._renderGroup(
-          // The name doubles as the HA-area link, so the link status line and
-          // the name-related toggles belong with it.
-          "Identity",
-          this._renderForm(
-            areaNameForm(a, haAreas.map((ha) => ha.name)),
-            (patch, live) =>
-              // A name change also decides `haArea` (see areaNamePatch).
-              this._applyElementPatch("area", a.id, areaNamePatch(patch, haAreas), live)
-          ),
-          this._renderAreaLinkRow(a, haAreas),
-          this._renderForm(formSlice(aSpec, ["showName", "labelSize"]), aApply)
-        )}
         ${this._renderGroup(
           "What it reads",
           this._renderForm(formSlice(aSpec, ["entity"]), aApply)
         )}
-        ${this._renderGroup(
+        ${a.entity ? this._renderGroup(
           "Color",
-          this._renderForm(formSlice(aSpec, ["highlight", "opacity", "activeOpacity"]), aApply),
-          this._renderColorRow({
-            label: "Color",
-            value: a.color,
-            swatch: "#03a9f4",
-            placeholder: "(primary)",
-            onLive: (color) => this._updateAreaLive(a.id, { color }),
-            onCommit: (color) => this._updateArea(a.id, { color }),
-          }),
+          this._renderForm(formSlice(aSpec, ["highlight", "activeOpacity"]), aApply),
           // The colours the bound entity drives. Same shape furniture and
           // devices already use, and gated the same way — without an entity
           // there is nothing to condition on. Until this existed the Entity
           // picker above was inert on its own: areaColor() resolves nothing
           // without an activeColor or a matching rule, so binding an entity
           // in the editor changed nothing and the feature looked unbuilt.
-          a.entity
-            ? html`
-                ${this._renderColorRow({
-                  label: "Active color",
-                  title: "Color while the entity is on",
-                  value: a.activeColor,
-                  swatch: "#03a9f4",
-                  placeholder: "(no change)",
-                  onLive: (activeColor) => this._updateAreaLive(a.id, { activeColor }),
-                  onCommit: (activeColor) => this._updateArea(a.id, { activeColor }),
-                })}
-                ${this._renderStateColorRules(a.stateColor, (stateColor) =>
-                  this._updateArea(a.id, { stateColor })
-                )}
-              `
-            : nothing
-        )}
+          html`
+            ${this._renderColorRow({
+              label: "Active color",
+              title: "Color while the entity is on",
+              value: a.activeColor,
+              swatch: "#03a9f4",
+              placeholder: "(no change)",
+              onLive: (activeColor) => this._updateAreaLive(a.id, { activeColor }),
+              onCommit: (activeColor) => this._updateArea(a.id, { activeColor }),
+            })}
+            ${this._renderStateColorRules(a.stateColor, (stateColor) =>
+              this._updateArea(a.id, { stateColor })
+            )}
+          `
+        ) : nothing}
         ${this._renderGroup(
           // What tapping the room does (issue #181). Last, as it is on every
           // other element: the thing it *does*, after everything it *is*.
           "Behavior",
           this._renderForm(
-            formSlice(aSpec, ["tap_action", "hold_action", "double_tap_action"]),
+            formSlice(aSpec, [
+              "zoomGesture",
+              "fitZoom",
+              "zoom",
+              "tap_action",
+              "hold_action",
+              "double_tap_action",
+            ]),
             aApply
           )
         )}
@@ -4954,17 +9508,135 @@ export class FloorplanCardEditor extends LitElement {
       `;
     }
 
+    if (sel.kind === "roof") {
+      const r = (this._floor().roofs ?? []).find((x) => x.id === sel.id);
+      if (!r) return html`${nothing}`;
+      const defaultWallHeight = this._config?.wallHeight ?? 60;
+      const rSpec = roofForm(r, defaultWallHeight);
+      const rApply = (patch: Record<string, unknown>, live: boolean) =>
+        this._applyElementPatch("roof", r.id, patch, live);
+      const { areas, items, furniture, trackers } = this._elementsUnderRoof(r);
+      const hasUnder = areas.length > 0 || items.length > 0 || furniture.length > 0 || trackers.length > 0;
+      return html`
+        <p class="hint" style="margin-top: 0;">
+          Roofs are configured in the editor; 3D geometry is not shown on the card yet.
+        </p>
+        ${this._renderForm(rSpec, rApply)}
+        ${this._renderColorRow({
+          label: "Roof color",
+          value: r.color,
+          swatch: "#8d6e63",
+          placeholder: "Default (#8d6e63)",
+          onLive: (color) => this._updateRoofLive(r.id, { color }),
+          onCommit: (color) => this._updateRoof(r.id, { color }),
+        })}
+        ${hasUnder
+          ? html`
+              <div class="related-elements">
+                <div class="related-label">Elements under roof:</div>
+                ${areas.length
+                  ? html`
+                      <div class="related-chips">
+                        ${areas.map(
+                          (a) => html`
+                            <button
+                              class="chip-btn"
+                              title="Select this room"
+                              @click=${() => {
+                                this._selection = [{ kind: "area", id: a.id }];
+                                this._liveEditKey = null;
+                              }}
+                            >
+                              <ha-icon icon="mdi:floor-plan"></ha-icon>
+                              ${a.name || "Room"}
+                            </button>
+                          `
+                        )}
+                      </div>
+                    `
+                  : nothing}
+                ${items.length
+                  ? html`
+                      <div class="related-chips">
+                        ${items.map(
+                          (it) => html`
+                            <button
+                              class="chip-btn"
+                              title="Select this device"
+                              @click=${() => {
+                                this._selection = [{ kind: "item", id: it.id }];
+                                this._liveEditKey = null;
+                              }}
+                            >
+                              <ha-icon icon="mdi:lightbulb-outline"></ha-icon>
+                              ${it.name || it.entity || "Item"}
+                            </button>
+                          `
+                        )}
+                      </div>
+                    `
+                  : nothing}
+                ${furniture.length
+                  ? html`
+                      <div class="related-chips">
+                        ${furniture.map(
+                          (fu) => html`
+                            <button
+                              class="chip-btn"
+                              title="Select this furniture"
+                              @click=${() => {
+                                this._selection = [{ kind: "furniture", id: fu.id }];
+                                this._liveEditKey = null;
+                              }}
+                            >
+                              <ha-icon icon="mdi:sofa-outline"></ha-icon>
+                              ${fu.type || "Furniture"}
+                            </button>
+                          `
+                        )}
+                      </div>
+                    `
+                  : nothing}
+                ${trackers.length
+                  ? html`
+                      <div class="related-chips">
+                        ${trackers.map(
+                          (tr) => html`
+                            <button
+                              class="chip-btn"
+                              title="Select this tracker"
+                              @click=${() => {
+                                this._selection = [{ kind: "tracker", id: tr.id }];
+                                this._liveEditKey = null;
+                              }}
+                            >
+                              <ha-icon icon="mdi:crosshairs-gps"></ha-icon>
+                              ${`Tracker (${Math.round(tr.w)}×${Math.round(tr.h)})`}
+                            </button>
+                          `
+                        )}
+                      </div>
+                    `
+                  : nothing}
+              </div>
+            `
+          : nothing}
+        <p class="hint">
+          Drag inside the roof footprint to move it; drag a vertex handle to reshape it.
+        </p>
+      `;
+    }
+
     if (sel.kind === "tracker") {
       const tr = (this._floor().trackers ?? []).find((x) => x.id === sel.id);
       if (!tr) return html`${nothing}`;
       const trSpec = trackerForm(tr);
       const trApply = (patch: Record<string, unknown>, live: boolean) =>
         this._applyElementPatch("tracker", tr.id, patch, live);
+      if (this._selectionPage === "properties") return html`
+        ${this._renderEssentialForm(trSpec, FloorplanCardEditor.TRACKER_GROUPS[0][1], trApply)}
+      `;
       return html`
-        ${this._renderGroup(
-          "Zone",
-          this._renderForm(formSlice(trSpec, FloorplanCardEditor.TRACKER_GROUPS[0][1]), trApply)
-        )}
         ${this._renderGroup(
           // The two distance sensors that place the marker inside the zone —
           // the thing a tracker actually is, so it gets its own group rather
@@ -4993,9 +9665,42 @@ export class FloorplanCardEditor extends LitElement {
       if (!w) return html`${nothing}`;
       const length = Math.round(Math.hypot(w.x2 - w.x1, w.y2 - w.y1));
       return html`
-        ${this._renderForm(wallForm(w), (patch, live) =>
-          this._applyElementPatch("wall", w.id, patch, live)
-        )}
+        ${this._renderEssentialForm(wallForm(w), ["x1", "y1", "x2", "y2", "thickness", "height", "kind"], (patch, live) => {
+          this._applyElementPatch("wall", w.id, patch, live);
+          // A thickness you set on a wall is the one you are drawing at.
+          const t = (patch as Partial<Wall>).thickness;
+          if (!live && typeof t === "number") this._setDefaultWallThickness(t);
+        })}
+        ${w.divider || isRailing(w) ? nothing : html`
+          <details class="wall-finishes">
+            <summary>Wall finishes</summary>
+            <p>Left and right follow the wall from start to end. Textures appear in 3D.</p>
+            ${(["left", "right"] as const).map(side => {
+              const colorKey = `${side}Color` as const;
+              const textureKey = `${side}Texture` as const;
+              const label = sideLabel(w, side);
+              return html`
+                ${this._renderColorRow({
+                  label: label + " color",
+                  value: w[colorKey],
+                  swatch: finish(w, side)?.color ?? "#999999",
+                  placeholder: "(default)",
+                  onLive: color => this._updateWallLive(w.id, { [colorKey]: color }),
+                  onCommit: color => this._updateWall(w.id, { [colorKey]: color }),
+                })}
+                <div class="row">
+                  <label for=${textureKey}>${label} texture</label>
+                  <select id=${textureKey} .value=${w[textureKey] ?? ""} @change=${(e: Event) => {
+                    const value = (e.target as HTMLSelectElement).value;
+                    this._updateWall(w.id, { [textureKey]: wallTextures.find(t => t === value) });
+                  }}>
+                    <option value="" ?selected=${!w[textureKey]}>Plain</option>
+                    ${wallTextures.map(t => html`<option value=${t} ?selected=${w[textureKey] === t}>
+                      ${t[0].toUpperCase() + t.slice(1)}</option>`)}
+                  </select>
+                </div>`;
+            })}
+          </details>`}
         <div class="row">
           <label>Length</label>
           <input
@@ -5032,6 +9737,355 @@ export class FloorplanCardEditor extends LitElement {
     }
 
     return html`${nothing}`;
+  }
+
+  private _renderPanelInspector(p: FloorInfoPanel): TemplateResult {
+    const f = this._floor();
+    const metrics = p.metrics ?? [];
+    const commitMetrics = (next: FloorInfoPanelMetric[]) =>
+      this._updatePanel(p.id, { metrics: next.length ? next : undefined });
+    const patchMetric = (i: number, part: Partial<FloorInfoPanelMetric>) =>
+      commitMetrics(metrics.map((m, j) => (j === i ? { ...m, ...part } : m)));
+
+    return html`
+      <div class="row">
+        <label>Title</label>
+        <input
+          type="text"
+          placeholder="e.g. Living Room, Climate"
+          .value=${p.title ?? ""}
+          @change=${(e: Event) =>
+            this._updatePanel(p.id, { title: (e.target as HTMLInputElement).value || undefined })}
+        />
+      </div>
+
+      <div class="row">
+        <label>Style</label>
+        <select
+          .value=${p.style ?? "card"}
+          @change=${(e: Event) =>
+            this._updatePanel(p.id, {
+              style: ((e.target as HTMLSelectElement).value || "card") as FloorInfoPanel["style"],
+            })}
+        >
+          <option value="card">Card (Home Assistant theme)</option>
+          <option value="minimal">Minimal (Dark translucent)</option>
+          <option value="pill">Pill (Single row)</option>
+          <option value="hud">HUD (Sci-Fi chamfered)</option>
+        </select>
+      </div>
+
+      <div class="row wide">
+        <label>
+          <input
+            type="checkbox"
+            .checked=${p.showTitle !== false}
+            @change=${(e: Event) =>
+              this._updatePanel(p.id, {
+                showTitle: (e.target as HTMLInputElement).checked ? undefined : false,
+              })}
+          />
+          Show title header
+        </label>
+      </div>
+
+      <div class="row wide">
+        <label>
+          <input
+            type="checkbox"
+            .checked=${p.showIcons !== false}
+            @change=${(e: Event) =>
+              this._updatePanel(p.id, {
+                showIcons: (e.target as HTMLInputElement).checked ? undefined : false,
+              })}
+          />
+          Show metric icons
+        </label>
+      </div>
+
+      <div class="row wide">
+        <label>
+          <input
+            type="checkbox"
+            .checked=${p.showLabels !== false}
+            @change=${(e: Event) =>
+              this._updatePanel(p.id, {
+                showLabels: (e.target as HTMLInputElement).checked ? undefined : false,
+              })}
+          />
+          Show metric labels
+        </label>
+      </div>
+
+      ${this._renderColorRow({
+        label: "Accent",
+        value: p.color,
+        swatch: "#00e5ff",
+        placeholder: "#00e5ff",
+        onLive: (color) => this._updatePanelLive(p.id, { color }),
+        onCommit: (color) => this._updatePanel(p.id, { color }),
+      })}
+
+      <div class="row">
+        <label>Target</label>
+        <select
+          .value=${p.targetType ?? "floor"}
+          @change=${(e: Event) => {
+            const tt = (e.target as HTMLSelectElement).value as FloorInfoPanel["targetType"];
+            const updates: Partial<FloorInfoPanel> = { targetType: tt, targetId: undefined };
+            if (tt === "roof") {
+              updates.showIn2D = false;
+              updates.showIn3D = true;
+            }
+            if (tt === "fixed" && !p.anchor) {
+              updates.anchor = { x: Math.round(p.x), y: Math.round(p.y) };
+            }
+            this._updatePanel(p.id, updates);
+          }}
+        >
+          <option value="floor">Floor (Unanchored)</option>
+          <option value="area">Area / Room</option>
+          <option value="furniture">Furniture</option>
+          <option value="roof">Roof</option>
+          <option value="fixed">Fixed coordinate</option>
+        </select>
+      </div>
+
+      ${p.targetType === "fixed"
+        ? html`
+            <div class="row">
+              <label>Anchor X, Y</label>
+              <input
+                class="num"
+                type="number"
+                title="Anchor X coordinate"
+                .value=${String(p.anchor?.x ?? Math.round(p.x))}
+                @change=${(e: Event) => {
+                  const input = e.target as HTMLInputElement;
+                  const n = Number(input.value);
+                  if (input.value !== "" && Number.isFinite(n)) {
+                    this._updatePanel(p.id, {
+                      anchor: { x: Math.round(n), y: p.anchor?.y ?? Math.round(p.y) },
+                    });
+                  }
+                }}
+              />
+              <input
+                class="num"
+                type="number"
+                title="Anchor Y coordinate"
+                .value=${String(p.anchor?.y ?? Math.round(p.y))}
+                @change=${(e: Event) => {
+                  const input = e.target as HTMLInputElement;
+                  const n = Number(input.value);
+                  if (input.value !== "" && Number.isFinite(n)) {
+                    this._updatePanel(p.id, {
+                      anchor: { x: p.anchor?.x ?? Math.round(p.x), y: Math.round(n) },
+                    });
+                  }
+                }}
+              />
+            </div>
+          `
+        : nothing}
+
+      ${p.targetType === "roof"
+        ? html`
+            <div class="row">
+              <label>Roof</label>
+              <select
+                .value=${p.targetId ?? ""}
+                @change=${(e: Event) =>
+                  this._updatePanel(p.id, {
+                    targetId: (e.target as HTMLSelectElement).value || undefined,
+                  })}
+              >
+                <option value="" ?selected=${!p.targetId}>(None / first roof)</option>
+                ${(f.roofs ?? []).map(
+                  (r, idx) =>
+                    html`<option value=${r.id} ?selected=${p.targetId === r.id}>
+                      ${r.id || `Roof ${idx + 1}`} (${r.type})
+                    </option>`
+                )}
+              </select>
+            </div>
+          `
+        : nothing}
+
+      ${p.targetType === "area"
+        ? html`
+            <div class="row">
+              <label>Room</label>
+              <select
+                .value=${p.targetId ?? ""}
+                @change=${(e: Event) =>
+                  this._updatePanel(p.id, {
+                    targetId: (e.target as HTMLSelectElement).value || undefined,
+                  })}
+              >
+                <option value="" ?selected=${!p.targetId}>(None / nearest)</option>
+                ${(f.areas ?? []).map(
+                  (a) => html`<option value=${a.id} ?selected=${p.targetId === a.id}>${a.name || a.id}</option>`
+                )}
+              </select>
+            </div>
+          `
+        : nothing}
+
+      ${p.targetType === "furniture"
+        ? html`
+            <div class="row">
+              <label>Item</label>
+              <select
+                .value=${p.targetId ?? ""}
+                @change=${(e: Event) =>
+                  this._updatePanel(p.id, {
+                    targetId: (e.target as HTMLSelectElement).value || undefined,
+                  })}
+              >
+                <option value="" ?selected=${!p.targetId}>(None)</option>
+                ${f.furniture.map(
+                  (fu) =>
+                    html`<option value=${fu.id} ?selected=${p.targetId === fu.id}>
+                      ${furnitureLabel(fu.type, this._symbols())} (${Math.round(fu.x)}, ${Math.round(fu.y)})
+                    </option>`
+                )}
+              </select>
+            </div>
+          `
+        : nothing}
+
+      <div class="row wide">
+        <label>
+          <input
+            type="checkbox"
+            .checked=${p.showLeaderLine !== false}
+            @change=${(e: Event) =>
+              this._updatePanel(p.id, {
+                showLeaderLine: (e.target as HTMLInputElement).checked ? undefined : false,
+              })}
+          />
+          Show connecting leader line to anchor
+        </label>
+      </div>
+
+      ${p.targetType === "roof"
+        ? html`
+            <div class="row wide hint">
+              Roof panels appear exclusively in the outside 3D house view when the roof is visible.
+            </div>
+          `
+        : html`
+            <div class="row wide">
+              <label>
+                <input
+                  type="checkbox"
+                  .checked=${p.showIn2D !== false}
+                  @change=${(e: Event) =>
+                    this._updatePanel(p.id, {
+                      showIn2D: (e.target as HTMLInputElement).checked ? undefined : false,
+                    })}
+                />
+                Visible in 2D top-down view
+              </label>
+            </div>
+
+            <div class="row wide">
+              <label>
+                <input
+                  type="checkbox"
+                  .checked=${p.showIn3D !== false}
+                  @change=${(e: Event) =>
+                    this._updatePanel(p.id, {
+                      showIn3D: (e.target as HTMLInputElement).checked ? undefined : false,
+                    })}
+                />
+                Visible in 3D perspective / stacked view
+              </label>
+            </div>
+          `}
+
+      <div class="row wide">
+        <label>
+          <input
+            type="checkbox"
+            .checked=${p.showOnlyWhenZoomed === true}
+            @change=${(e: Event) =>
+              this._updatePanel(p.id, {
+                showOnlyWhenZoomed: (e.target as HTMLInputElement).checked ? true : undefined,
+              })}
+          />
+          Only show when room is zoomed into (uncluttered view)
+        </label>
+      </div>
+
+      <div class="row wide panel-metric-head">
+        <label>Metrics</label>
+        <button
+          @click=${() =>
+            commitMetrics([
+              ...metrics,
+              { entity: "" },
+            ])}
+        >
+          <ha-icon icon="mdi:plus"></ha-icon> Add metric
+        </button>
+      </div>
+
+      ${metrics.map(
+        (m, i) => html`
+          <div class="row wide item-reading">
+            ${this._renderEntityPicker(
+              m.entity ?? "",
+              (entity) => patchMetric(i, { entity: entity || undefined })
+            )}
+            ${this._renderAttributePicker(
+              m.entity,
+              m.attribute ?? "",
+              (attribute) => patchMetric(i, { attribute: attribute || undefined }),
+              "Attribute to display"
+            )}
+            <button
+              class="rule-remove"
+              aria-label="Remove metric"
+              title="Remove metric"
+              @click=${() => commitMetrics(metrics.filter((_, j) => j !== i))}
+            >
+              <ha-icon icon="mdi:close"></ha-icon>
+            </button>
+          </div>
+          <div class="row wide panel-metric-fields">
+            <input
+              class="panel-metric-field"
+              type="text"
+              placeholder="Label"
+              title="Metric label"
+              .value=${m.label ?? ""}
+              @change=${(e: Event) =>
+                patchMetric(i, { label: (e.target as HTMLInputElement).value || undefined })}
+            />
+            <input
+              class="panel-metric-unit"
+              type="text"
+              placeholder="Unit"
+              title="Unit (e.g. °C, %, W)"
+              .value=${m.unit ?? ""}
+              @change=${(e: Event) =>
+                patchMetric(i, { unit: (e.target as HTMLInputElement).value || undefined })}
+            />
+            <input
+              class="panel-metric-field"
+              type="text"
+              placeholder="mdi:icon"
+              title="Icon override (e.g. mdi:thermometer)"
+              .value=${m.icon ?? ""}
+              @change=${(e: Event) =>
+                patchMetric(i, { icon: (e.target as HTMLInputElement).value || undefined })}
+            />
+          </div>
+        `
+      )}
+    `;
   }
 
   /**
@@ -5137,119 +10191,9 @@ export class FloorplanCardEditor extends LitElement {
   // and forms stay in the Home Assistant theme, which is what makes the canvas
   // read as the plan rather than as more editor chrome.
   static styles = [
+    css`[hidden] { display: none !important; }`,
     skinTokens,
     css`
-    .editor {
-      display: flex;
-      flex-direction: column;
-      gap: 8px;
-    }
-    /* Full-screen workspace, shown as a popover so the top layer lifts it clear
-       of HA's edit dialog (whose surface is transformed — see updated()). The
-       resets undo the UA popover defaults: fit-content size, auto margins, a
-       solid border and padding. The fixed position only matters to the
-       non-popover fallback, where the transformed dialog surface is the
-       containing block — there "fullscreen" fills the dialog, not the page. */
-    .editor.fullscreen {
-      position: fixed;
-      inset: 0;
-      z-index: 100;
-      width: auto;
-      height: auto;
-      max-width: none;
-      max-height: none;
-      margin: 0;
-      border: none;
-      padding: 12px;
-      box-sizing: border-box;
-      color: inherit;
-      background: var(--card-background-color, #fff);
-      overflow: hidden;
-    }
-    /* Toolbar-icon buttons (Expand/Exit, Apply) — match the gear button's
-       icon+label alignment so they read as part of the toolbar. */
-    .expand-toggle,
-    .apply-btn {
-      display: inline-flex;
-      align-items: center;
-      gap: 5px;
-    }
-    /* Apply writes to the dashboard, unlike everything else in the toolbar —
-       accented so it reads as the one committing action. */
-    .apply-btn {
-      color: var(--primary-color, #03a9f4);
-      border-color: var(--primary-color, #03a9f4);
-    }
-    /* Why the last Apply didn't go through; sits in the toolbar so it is
-       visible in the fullscreen workspace too, where nothing else is. */
-    .apply-error {
-      font-size: 12px;
-      color: var(--error-color, #c62828);
-    }
-    /* Below the two toolbars: the canvas and the element/project sections.
-       Stacked at dialog width; split into canvas + docked side panel when
-       expanded so the extra width isn't wasted. */
-    .workspace {
-      display: flex;
-      flex-direction: column;
-      gap: 8px;
-      min-width: 0;
-    }
-    .side {
-      display: flex;
-      flex-direction: column;
-      gap: 8px;
-      min-width: 0;
-    }
-    .editor.fullscreen .workspace {
-      flex-direction: row;
-      align-items: stretch;
-      flex: 1 1 auto;
-      min-height: 0;
-    }
-    .editor.fullscreen .canvas-outer {
-      flex: 1 1 auto;
-      min-width: 0;
-      min-height: 0;
-      display: flex;
-      flex-direction: column;
-    }
-    .editor.fullscreen .canvas-wrap {
-      flex: 1 1 auto;
-      min-height: 0;
-      height: auto;
-      resize: none;
-    }
-    /* Docked inspector — fixed, scrollable column beside the canvas. */
-    .editor.fullscreen .side {
-      flex: 0 0 340px;
-      overflow-y: auto;
-      overflow-x: hidden;
-      padding-right: 2px;
-    }
-    /* At real dialog width the side panel can drop below instead of squeezing
-       the canvas to nothing. */
-    @media (max-width: 900px) {
-      .editor.fullscreen .workspace {
-        flex-direction: column;
-        /* Stacked panels can exceed a short viewport (phone landscape) — the
-           root clips, so the workspace itself must scroll. */
-        overflow-y: auto;
-      }
-      .editor.fullscreen .side {
-        flex: 0 0 auto;
-        max-height: 40vh;
-      }
-    }
-    .toolbar {
-      display: flex;
-      gap: 4px;
-      align-items: center;
-      flex-wrap: wrap;
-    }
-    .toolbar .spacer {
-      flex: 1;
-    }
     /* generic inline cluster of related controls */
     .group {
       display: inline-flex;
@@ -5308,6 +10252,63 @@ export class FloorplanCardEditor extends LitElement {
     .context-bar .ctx-hint {
       font-size: 12px;
       color: var(--secondary-text-color);
+    }
+    /* Trace template (editor only). The sheet takes the pointer while the
+       template is being moved or calibrated; the marks keep a screen-pixel
+       stroke so they stay aimable at any zoom. */
+    .ref-floor line {
+      stroke: var(--primary-color, #03a9f4);
+      stroke-linecap: round;
+    }
+    .ref-floor line.divider {
+      stroke-dasharray: 8 6;
+    }
+    .trace-sheet {
+      fill: transparent;
+      pointer-events: all;
+    }
+    .trace-sheet.move {
+      cursor: move;
+    }
+    .trace-sheet.calibrate {
+      cursor: crosshair;
+    }
+    .trace-mark,
+    .trace-measure {
+      pointer-events: none;
+    }
+    .trace-mark circle,
+    .trace-mark line,
+    .trace-measure {
+      fill: none;
+      stroke: #e91e63;
+      stroke-width: 2px;
+      vector-effect: non-scaling-stroke;
+    }
+    .trace-measure {
+      stroke-dasharray: 6 4;
+    }
+    .trace-mark text {
+      fill: #e91e63;
+      font-weight: 600;
+    }
+    .trace-name {
+      flex: 1;
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      font-size: 13px;
+    }
+    .trace-range {
+      flex: 1;
+      min-width: 0;
+    }
+    .trace-actions {
+      flex-wrap: wrap;
+    }
+    .trace-error {
+      color: var(--error-color, #db4437);
     }
     .context-bar .ctx-count {
       font-size: 12px;
@@ -5412,7 +10413,8 @@ export class FloorplanCardEditor extends LitElement {
     svg.door,
     svg.window,
     svg.tracker,
-    svg.area {
+    svg.area,
+    svg.roof {
       cursor: crosshair;
     }
     .grid {
@@ -5451,8 +10453,13 @@ export class FloorplanCardEditor extends LitElement {
     .fp-wall-neon {
       filter: var(--fp-skin-wall-filter, none);
     }
+    /* Thin, as the card draws a railing (issue #182) — see the card's rule. */
+    line.wall.railing {
+      stroke-width: calc(var(--fp-skin-wall-width, 8) * 0.4);
+    }
     line.wall.selected {
       stroke: var(--primary-color, #03a9f4);
+      filter: drop-shadow(0 0 2px var(--primary-color, #03a9f4));
     }
     line.wall.draft {
       opacity: 0.5;
@@ -5487,11 +10494,32 @@ export class FloorplanCardEditor extends LitElement {
       stroke-width: 22;
       cursor: move;
     }
+    .wall-hit.side-wall-edge.ns,
+    .wall.side-wall-edge.ns {
+      cursor: ns-resize;
+    }
+    .wall-hit.side-wall-edge.ew,
+    .wall.side-wall-edge.ew {
+      cursor: ew-resize;
+    }
     .opening-hit {
       cursor: move;
     }
+    /* The skylight's grab area — invisible, but painted, which is what makes
+       it hit-testable at all: a fill of none would leave the rectangle as empty
+       as the floor under it. */
+    .skylight-hit,
+    .passage-hit {
+      fill: transparent;
+    }
     .furn-hit {
       cursor: move;
+    }
+    .furn-hit.card-hidden {
+      opacity: 0.35;
+    }
+    .furn-hit.card-hidden.selected {
+      opacity: 0.65;
     }
     .furn-outline {
       fill: none;
@@ -5521,7 +10549,10 @@ export class FloorplanCardEditor extends LitElement {
       position: absolute;
       top: calc(100% + 6px);
       right: 0;
-      z-index: 20;
+      /* Above the inspector's sticky tabs (z-index 50 in
+         editor-workspace-styles.ts): in the expanded editor the Add menu
+         drops over the docked inspector, and the tabs painted through it. */
+      z-index: 60;
       min-width: 220px;
       padding: 8px;
       background: var(--card-background-color, #fff);
@@ -5536,7 +10567,7 @@ export class FloorplanCardEditor extends LitElement {
     .pop-backdrop {
       position: fixed;
       inset: 0;
-      z-index: 19;
+      z-index: 59;
     }
     .pop-row {
       display: flex;
@@ -5751,58 +10782,85 @@ export class FloorplanCardEditor extends LitElement {
       stroke-width: 1.5;
       cursor: grab;
     }
+    .area-shared-wall {
+      fill: none;
+      stroke: var(--secondary-text-color, #666);
+      stroke-width: 1;
+      stroke-linecap: round;
+      stroke-dasharray: 3 4;
+      opacity: 0.22;
+      pointer-events: none;
+      vector-effect: non-scaling-stroke;
+    }
+    .area-edge-hit {
+      stroke: transparent;
+      stroke-width: 18;
+      cursor: pointer;
+      pointer-events: stroke;
+    }
+    .area-edge-hit.ew,
+    .area-edge-handle.ew,
+    .area-wall-toggle.ew {
+      cursor: ew-resize;
+    }
+    .area-edge-hit.ns,
+    .area-edge-handle.ns,
+    .area-wall-toggle.ns {
+      cursor: ns-resize;
+    }
+    .area-edge-hit.modifier-ready.ew,
+    .area-edge-hit.modifier-ready.ns,
+    .area-edge-handle.modifier-ready.ew,
+    .area-edge-handle.modifier-ready.ns,
+    .area-edge-hit.modifier-ready,
+    .area-edge-handle.modifier-ready {
+      cursor: copy;
+    }
+    .area-edge-handle.side-wall-toggle.ew,
+    .area-edge-handle.side-wall-toggle.ns,
+    .area-wall-toggle {
+      cursor: pointer;
+      fill: var(--card-background-color, #fff);
+      stroke: var(--fp-skin-wall, var(--primary-text-color));
+      stroke-width: 2;
+      stroke-linejoin: round;
+      vector-effect: non-scaling-stroke;
+    }
+    .area-edge-handle.wall,
+    .area-wall-toggle.wall {
+      fill: var(--fp-skin-wall, var(--primary-text-color));
+      stroke: var(--fp-skin-wall, var(--primary-text-color));
+    }
+    .area-edge-handle.divider,
+    .area-wall-toggle.divider {
+      fill: var(--card-background-color, #fff);
+      stroke-dasharray: 2 2;
+    }
     .items {
       position: absolute;
       inset: 0;
       pointer-events: none;
     }
     /*
-     * overlayScale: plan, previewed (issue #192). The same two lines the card
-     * uses, on the box that plays the same part: the stage carries the canvas
-     * ratio, so 100cqw is the plan's own width on screen and --fp-u is one
-     * canvas unit. Declared on .items rather than .stage for the reason the
-     * card documents — an unregistered custom property substitutes as a token
-     * stream, so the cqw resolves where it is used, which stays correct if
-     * --fp-u is ever registered with @property.
+     * overlayScale: plan, previewed (issue #192). The same unit the card uses,
+     * on the box that plays the same part: the stage carries the canvas ratio,
+     * so its width is the plan's own width on screen and --fp-u is one canvas
+     * unit. The card reads that width with a container query; the editor
+     * measures it (--fp-sw, set by _observeStage) because a container inside
+     * the expanded editor can lose its layout (issue #401).
      *
      * Zoom falls out of it rather than needing a term of its own: the stage's
-     * width is a percentage of the zoom, so zooming in widens the container and
+     * width is a percentage of the zoom, so zooming in widens the stage and
      * every canvas-unit measure grows with the drawing — which is the mode.
-     */
-    .stage.scale-plan {
-      container-type: inline-size;
-    }
-    /*
-     * The unit itself, declared twice on purpose.
      *
-     * The fallback in var(--fp-u, 1px) is not the safety net it looks like: it
-     * fires when the property is *unset*, never when its value fails to
-     * resolve. A browser with no container queries parses the calc quite
-     * happily -- a custom property takes almost any token stream -- and then
-     * every property using it is invalid at computed-value time, so each falls
-     * back to its own initial value. Width becomes auto, and a badge collapses
-     * to its borders: about 3px, with its label landing on top of it because
-     * the item's box collapsed with it.
-     *
-     * So the plain value is declared first, and the container-query one only
-     * where it can actually be computed. One pixel per canvas unit is exactly
-     * what overlayScale fixed draws, which is the right thing to degrade to: a
-     * plan that looks like it did before canvas units existed, rather than one
-     * with 3px badges.
-     *
-     * The guard tests the unit as well as the property, because they are two
-     * features and only one of them is what the declaration is made of. A
-     * browser with container-type but no cqw would pass a check for the
-     * property and then fail on the value, which is the exact collapse this is
-     * here to stop. Test what is actually used; it costs one more clause.
+     * Until the first measurement, --fp-sw falls back to the plan's own width
+     * in pixels, so a unit is 1px: exactly what overlayScale fixed draws.
+     * overlayMinWidth clamps the unit exactly as the card does.
      */
     .stage.scale-plan .items {
-      --fp-u: 1px;
-    }
-    @supports (container-type: inline-size) and (width: 1cqw) {
-      .stage.scale-plan .items {
-        --fp-u: calc(100cqw / var(--fp-plan-w));
-      }
+      --fp-u: calc(
+        max(var(--fp-sw, calc(var(--fp-plan-w) * 1px)), var(--fp-min-w, 0px)) / var(--fp-plan-w)
+      );
     }
     /* Label padding and offsets go to em so they track the text with the plan,
        exactly as the card's own scale-plan rules do. Hairlines stay px on
@@ -5823,6 +10881,10 @@ export class FloorplanCardEditor extends LitElement {
     }
     .stage.scale-plan .ilabel-right {
       left: calc(100% + 0.33em);
+    }
+    .stage.scale-plan .ilabel-above {
+      top: auto;
+      bottom: calc(100% + 0.17em);
     }
     /* Preview of the card's shutter badge. Inherits .items' pointer-events:
        none — the opening underneath stays clickable for selection and drag. */
@@ -5899,6 +10961,20 @@ export class FloorplanCardEditor extends LitElement {
       color: var(--fp-skin-text, var(--primary-text-color));
       box-shadow: var(--fp-skin-badge-shadow, 0 1px 3px rgba(0, 0, 0, 0.25));
     }
+    /* Mirrors the card's .badge-picture (issue #420). Inert to the pointer so
+       dragging the device never starts a native image drag. */
+    .badge-picture {
+      display: block;
+      flex: none;
+      width: 100%;
+      height: 100%;
+      border-radius: inherit;
+      object-fit: cover;
+      pointer-events: none;
+      user-select: none;
+      -webkit-user-select: none;
+      -webkit-touch-callout: none;
+    }
     /* Mirrors the card's .badge-value (issue #106) — the canvas must show the
        reading exactly as the plan will draw it. */
     .badge-value {
@@ -5948,6 +11024,20 @@ export class FloorplanCardEditor extends LitElement {
       border-radius: 50%;
       border: 2px solid var(--fp-ripple-color);
       opacity: 0;
+
+      /* Keep only the angular slice the ring should travel along */
+      -webkit-mask: conic-gradient(
+        from calc(var(--fp-ripple-direction) * 1deg - var(--fp-ripple-width) * 1deg / 2),
+        #000 0deg,
+        #000 calc(var(--fp-ripple-width) * 1deg),
+        transparent calc(var(--fp-ripple-width) * 1deg)
+      );
+      mask: conic-gradient(
+        from calc(var(--fp-ripple-direction) * 1deg - var(--fp-ripple-width) * 1deg / 2),
+        #000 0deg,
+        #000 calc(var(--fp-ripple-width) * 1deg),
+        transparent calc(var(--fp-ripple-width) * 1deg)
+      );
     }
     .ripple.active .ring {
       animation: fp-ripple 1.8s ease-out infinite;
@@ -6011,8 +11101,12 @@ export class FloorplanCardEditor extends LitElement {
       stroke-dasharray: 6 4;
       pointer-events: none;
     }
-    .area-hit {
+    .area-hit,
+    .roof-hit {
       cursor: move;
+    }
+    .roof-shape {
+      pointer-events: none;
     }
     /* Dead-space hatching (issue #88): a whole region of the canvas, so it must
        never take a pointer event — it sits over the very walls and doors you
@@ -6126,6 +11220,19 @@ export class FloorplanCardEditor extends LitElement {
     .fp-glow {
       mix-blend-mode: screen;
     }
+    /* An LED strip's run (issue #298), drawn as the card draws it. */
+    .fp-strip {
+      stroke: var(--secondary-text-color, #888);
+      stroke-width: 3;
+      stroke-linecap: round;
+      stroke-dasharray: 2 5;
+      opacity: 0.7;
+      pointer-events: none;
+    }
+    .fp-strip.on {
+      stroke-dasharray: none;
+      opacity: 1;
+    }
     /* Radius guide for the selected cast-light device (issue #108). Outline
        only — it shows how far the light reaches without pretending it is on. */
     .glow-guide {
@@ -6223,7 +11330,8 @@ export class FloorplanCardEditor extends LitElement {
     ha-icon.anim-spin {
       animation: fp-icon-spin 2s linear infinite;
     }
-    ha-icon.anim-pulse {
+    ha-icon.anim-pulse,
+    .badge-fill.anim-pulse {
       animation: fp-icon-pulse 1.6s ease-in-out infinite;
     }
     @keyframes fp-icon-spin {
@@ -6245,7 +11353,8 @@ export class FloorplanCardEditor extends LitElement {
     }
     @media (prefers-reduced-motion: reduce) {
       ha-icon.anim-spin,
-      ha-icon.anim-pulse {
+      ha-icon.anim-pulse,
+      .badge-fill.anim-pulse {
         animation: none;
       }
     }
@@ -6282,6 +11391,10 @@ export class FloorplanCardEditor extends LitElement {
     }
     .ilabel-right {
       left: calc(100% + 4px);
+    }
+    .ilabel-above {
+      top: auto;
+      bottom: calc(100% + 2px);
     }
     /* The card's own label line, drawn as the card draws it (issue #135):
        full-strength ink, and no width clamp — the card has none, and clipping
@@ -6322,6 +11435,28 @@ export class FloorplanCardEditor extends LitElement {
       gap: 6px;
       cursor: pointer;
     }
+    .panel-metric-head {
+      margin-top: 10px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
+    .panel-metric-head label {
+      font-weight: 600;
+    }
+    .panel-metric-fields {
+      display: flex;
+      gap: 4px;
+      margin-bottom: 6px;
+    }
+    .panel-metric-field {
+      flex: 1 1 0;
+      min-width: 0;
+    }
+    .panel-metric-unit {
+      flex: 0 0 54px;
+      min-width: 0;
+    }
     /* The panel ("Project" config) and the new element-edit area share the
        same boxed look so the two sections below the canvas read as siblings. */
     .panel,
@@ -6329,14 +11464,6 @@ export class FloorplanCardEditor extends LitElement {
       border: 1px solid var(--divider-color, #ccc);
       border-radius: 8px;
       padding: 10px;
-    }
-    .section-title {
-      margin: 0 0 8px;
-      font-size: 11px;
-      font-weight: 600;
-      text-transform: uppercase;
-      letter-spacing: 0.06em;
-      color: var(--secondary-text-color);
     }
     /* Element header: kind icon + summary + the selection's actions.
        The actions are the fixed part and the summary is the elastic one: a
@@ -6380,37 +11507,12 @@ export class FloorplanCardEditor extends LitElement {
       --mdc-icon-size: 16px;
       color: inherit;
     }
-    /* Collapsible Project section header. */
-    .section-toggle {
-      display: flex;
-      align-items: center;
-      gap: 6px;
-      width: 100%;
-      border: none;
-      background: none;
-      padding: 2px 0;
-      margin: 0;
-      cursor: pointer;
-      color: var(--secondary-text-color);
-      text-align: left;
-    }
-    .section-toggle ha-icon {
-      --mdc-icon-size: 16px;
-    }
-    .section-toggle .section-title-inline {
-      font-size: 11px;
-      font-weight: 600;
-      text-transform: uppercase;
-      letter-spacing: 0.06em;
-    }
-    .section-toggle .section-summary {
-      font-size: 12px;
-      color: var(--secondary-text-color);
-      opacity: 0.8;
-      text-transform: none;
-    }
-    .panel-body {
-      margin-top: 10px;
+    /* Lock in place (issue #191). The pressed state has to read at a glance:
+       it is the only one of these buttons that describes a state rather than
+       performing an action, and "why won't this drag" is the question it
+       exists to answer. */
+    .edit-head button.on {
+      color: var(--primary-color);
     }
     /* Field rows flow into responsive columns so the below-canvas sections
        stay short at HA-dialog width (~700px fits two columns). Rows that
@@ -6425,69 +11527,6 @@ export class FloorplanCardEditor extends LitElement {
     .rows > .hint,
     .rows > p {
       grid-column: 1 / -1;
-    }
-    /* ---- Element panel groups --------------------------------------------
-       The device panel is two dozen controls; ungrouped, finding one meant
-       reading all of them. Each group is a heading and a hairline above it,
-       with real space between groups so the eye can skip a whole section it
-       does not want.
-
-       The rule is on the group rather than between them, and the first group
-       drops it: a line above the very first heading would read as a border
-       around the panel rather than as a separator inside it. */
-    .cfg-group {
-      border-top: 1px solid var(--divider-color, #e0e0e0);
-      padding-top: 14px;
-      margin-top: 18px;
-    }
-    /* A collapsed group is one line, and a column of one-line headings wants
-       to read as a list rather than as eight things with a gap each. */
-    .cfg-group:not(.open) {
-      padding-top: 8px;
-      margin-top: 8px;
-    }
-    /* Ties with the rule above on specificity, so it has to stay below it:
-       the first group leads the panel and takes no space above it whether it
-       is open or shut. */
-    .cfg-group:first-of-type {
-      border-top: none;
-      padding-top: 0;
-      margin-top: 0;
-    }
-    /* The heading names the group without competing with the field labels
-       beneath it: same size, but the primary ink and a little letter-spacing,
-       so it reads as a heading rather than as one more row label.
-
-       It is also the group's disclosure control, so it undoes the panel's
-       generic button look (border, chip padding, capitalize — which would
-       print "What it reads" as "What It Reads") and keeps the heading's own
-       type. Full width so the whole line is the hit target, not just the
-       glyph. */
-    .cfg-group-title {
-      display: flex;
-      align-items: center;
-      gap: 4px;
-      width: 100%;
-      margin: 0 0 10px;
-      padding: 2px 0;
-      border: none;
-      border-radius: 0;
-      background: none;
-      cursor: pointer;
-      text-align: left;
-      text-transform: none;
-      font: inherit;
-      font-size: 13px;
-      font-weight: 500;
-      letter-spacing: 0.02em;
-      color: var(--primary-text-color);
-    }
-    /* The chevron is the affordance, so it stays quieter than the title it
-       points at. */
-    .cfg-group-title ha-icon {
-      --mdc-icon-size: 18px;
-      flex: none;
-      color: var(--secondary-text-color);
     }
     /* ha-form packs its own fields tightly; the last one in a group should not
        sit flush against the next group's rule. */
@@ -6661,6 +11700,59 @@ export class FloorplanCardEditor extends LitElement {
       border-color: var(--fp-active, var(--fp-skin-active, var(--state-light-active-color, var(--state-active-color, #fdd835))));
       color: var(--fp-ink, var(--fp-skin-active-ink, var(--text-primary-color, #212121)));
     }
+    /* The off colour, previewed as the card paints it (issue #228). Below
+       .active-colored and .state-colored in the same order the card uses. */
+    .edit-item .badge.inactive-colored {
+      background: var(--fp-inactive);
+      border-color: var(--fp-inactive);
+      color: var(--fp-ink, var(--text-primary-color, #212121));
+    }
+    /* The floor switcher's drag handle (issue #281). Drawn as the switcher it
+       stands for rather than as a generic grip, so what you drag looks like
+       what you are placing — and centred on its anchor, which is what makes
+       the drop land where the pointer is. */
+    .switcher-handle {
+      position: absolute;
+      /* The overlay it sits in is pointer-events:none so clicks reach the
+         canvas underneath; anything in there that is meant to be grabbed has
+         to turn them back on for itself. Without this the handle drew
+         perfectly and could not be picked up at all. */
+      pointer-events: auto;
+      transform: translate(-50%, -50%);
+      width: max-content;
+      cursor: grab;
+      touch-action: none;
+      z-index: 4;
+    }
+    /* Only the Select tool moves the switcher, so under a drawing tool the
+       handle is just in the way: it sits above the canvas and would swallow a
+       wall, door or area gesture started beneath it, since its own pointerdown
+       handler ignores every tool but Select. It stays visible, as the footprint
+       the card's buttons will cover, and lets the pointer through. */
+    .switcher-handle.passive {
+      pointer-events: none;
+      cursor: default;
+    }
+    .switcher-handle.dragging {
+      cursor: grabbing;
+    }
+    /* Compact chrome lays the card's buttons across a row rather than down a
+       column (issue #152), and the handle has to agree: its whole job is to
+       show the footprint the block will have, and a column standing in for a
+       row can sit happily in a gap the real thing overflows. Wrapped and
+       centred for the same reason the card's is wrapped — eight floors is
+       exactly the case a row is worst at. */
+    .switcher-handle.floor-switcher.row {
+      justify-content: center;
+    }
+    /* Dimmed until it has been placed, so the canvas does not claim a position
+       is stored when none is. Its tooltip says the same thing in words. */
+    .switcher-handle.default {
+      opacity: 0.55;
+    }
+    .switcher-handle .sh-btn {
+      pointer-events: none;
+    }
     .state-color-rule select {
       flex: 0 0 96px;
     }
@@ -6687,6 +11779,29 @@ export class FloorplanCardEditor extends LitElement {
       flex: 1 1 100%;
       min-width: 0;
     }
+    /* Named colours (issue #265). The dropdown is the narrowest control in
+       the row and never grows: it holds short names, and the swatch beside it
+       is what you actually read the colour off. It is absent entirely on a
+       plan with no palette, so these rules cost an unpalettised editor
+       nothing. */
+    .row select.palette-pick {
+      flex: 0 1 96px;
+      min-width: 0;
+    }
+    .palette-panel {
+      gap: 6px;
+    }
+    /* The name leads — it is what the dropdowns elsewhere will show — and the
+       colour text box gives up width first, exactly as a state rule's does. */
+    .row.palette-row input.palette-name {
+      flex: 1 1 90px;
+      min-width: 60px;
+    }
+    .row.palette-row input.palette-color {
+      flex: 1 1 60px;
+      min-width: 60px;
+    }
+    .palette-row .rule-remove,
     .state-color-rule .rule-remove,
     .state-color-add button {
       display: inline-flex;
@@ -6740,7 +11855,92 @@ export class FloorplanCardEditor extends LitElement {
     .ha-link-chip .unlink:hover {
       opacity: 1;
     }
+    .related-elements {
+      margin-top: 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .related-label {
+      font-size: 12px;
+      font-weight: 500;
+      color: var(--secondary-text-color);
+    }
+    .related-chips {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+    .chip-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 4px 10px;
+      border-radius: 14px;
+      font-size: 12px;
+      background: var(--secondary-background-color, #eceff1);
+      color: var(--primary-text-color);
+      border: 1px solid var(--divider-color, #e0e0e0);
+      cursor: pointer;
+      transition: background 0.15s, border-color 0.15s;
+    }
+    .chip-btn:hover {
+      background: var(--primary-color, #03a9f4);
+      color: var(--text-primary-color, #fff);
+      border-color: var(--primary-color, #03a9f4);
+    }
+    .chip-btn ha-icon {
+      --mdc-icon-size: 16px;
+    }
+    .visibility-group {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .item-visibility-conditions {
+      margin-top: 16px;
+      padding-top: 12px;
+      border-top: 1px solid var(--divider-color, rgba(0, 0, 0, 0.12));
+    }
+    .visibility-subtitle {
+      font-weight: 500;
+      margin-bottom: 8px;
+    }
+    .visibility-status-row {
+      display: flex;
+      align-items: center;
+    }
+    .visibility-status-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 4px 10px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 500;
+      line-height: 1;
+    }
+    .visibility-status-badge ha-icon {
+      --mdc-icon-size: 16px;
+    }
+    .visibility-status-badge.status-neutral {
+      background: var(--secondary-background-color, #eceff1);
+      color: var(--secondary-text-color, #757575);
+      border: 1px solid var(--divider-color, #e0e0e0);
+    }
+    .visibility-status-badge.status-met {
+      background: rgba(76, 175, 80, 0.15);
+      color: var(--success-color, #4caf50);
+      border: 1px solid rgba(76, 175, 80, 0.3);
+    }
+    .visibility-status-badge.status-unmet {
+      background: rgba(255, 152, 0, 0.15);
+      color: var(--warning-color, #ff9800);
+      border: 1px solid rgba(255, 152, 0, 0.3);
+    }
   `,
+    floorSwitcherStyles,
+    editorWorkspaceStyles,
   ];
 }
 

@@ -1,6 +1,13 @@
-import { defineConfig } from "vite";
+import { configDefaults, defineConfig } from "vitest/config";
 
 export default defineConfig({
+  test: {
+    setupFiles: ["./vitest.setup.ts"],
+    // `*.browser.test.ts` needs a real browser (layout, a live CTM, pointer
+    // capture) and runs under vitest.browser.config.ts — see CONTRIBUTING.md.
+    // `demo/.frontend` is a checkout of Home Assistant with its own tests.
+    exclude: [...configDefaults.exclude, "src/**/*.browser.test.ts", "demo/.frontend/**"],
+  },
   build: {
     lib: {
       entry: "src/index.ts",

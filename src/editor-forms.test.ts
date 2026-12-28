@@ -1,4 +1,13 @@
 import { describe, it, expect } from "vitest";
+it("edits badge mounting height without changing its plan position", () => {
+  const form = itemBadgeForm({ id: "lamp", entity: "light.lamp", kind: "light", x: 20, y: 30, elevation: { from: 80 } });
+  expect(form.data.elevationFrom).toBe(80);
+  expect(form.toPatch!({ elevationFrom: 130 })).toEqual({ elevation: { from: 130 } });
+  expect(form.toPatch!({ elevationFrom: 0 })).toEqual({ elevation: { from: 0 } });
+  for (const value of ["", -1, Infinity, NaN, 10001]) {
+    expect(form.toPatch!({ elevationFrom: value })).toEqual({ elevation: { from: undefined } });
+  }
+});
 import {
   isLiveField,
   diffFormValue,
@@ -6,6 +15,7 @@ import {
   openingForm,
   formSlice,
   itemEntityForm,
+  itemRoomForm,
   itemIdentityForm,
   itemShowStateForm,
   itemLabelForm,
@@ -20,19 +30,30 @@ import {
   projectDisplayForm,
   projectPressForm,
   projectSkinForm,
+  projectRoomTintsForm,
   projectSunForm,
   projectReliefForm,
   projectDeadSpaceForm,
   floorImageForm,
   areaForm,
   areaNameForm,
+  itemGroup7aForm,
+  roofForm,
+  defaultRoofHeight,
 } from "./editor-forms";
 import { itemHasLabel } from "./render";
 import type { FormField } from "./editor-forms";
-import type { Area, Opening, FloorItem, Floor, Furniture, Tracker, FloorplanCardConfig } from "./types";
-import { DEFAULT_GLOW_RADIUS, DEFAULT_PRESS_EFFECT } from "./types";
+import type { Area, FloorText, Opening, FloorItem, Floor, Furniture, Tracker, FloorplanCardConfig, Roof } from "./types";
+import {
+  DEFAULT_GLOW_RADIUS,
+  DEFAULT_STRIP_LENGTH,
+  DEFAULT_PRESS_EFFECT,
+  MAX_AREA_ZOOM_FIT,
+  DEFAULT_ZOOMED_OVERLAY_SCALE,
+} from "./types";
 import { DEFAULT_SKIN, SKINS, MAX_SKIN_WALL_WIDTH } from "./skins";
 import { DEFAULT_SUN_BEARING, SUN_REACH } from "./render";
+import { MAX_WALL_HEIGHT } from "./projection";
 
 const fields: FormField[] = [
   { name: "name", label: "Name", selector: { text: {} } },
@@ -97,6 +118,21 @@ describe("normalizeFormPatch", () => {
     expect(normalizeFormPatch({ angle: -30 }, fields).angle).toBe(330);
   });
 
+  it("keeps a full turn as 360 on badge and text angles (issue #387)", () => {
+    // 360 turns the badge or text with a rotated display; 0 keeps it upright,
+    // so the slider's end stop must not save as 0.
+    const item = { id: "i", entity: "light.a", kind: "light", x: 0, y: 0 } as FloorItem;
+    const text = { id: "t", x: 0, y: 0, text: "hi" } as FloorText;
+    for (const spec of [itemBadgeForm(item), textForm(text)]) {
+      expect(normalizeFormPatch({ angle: 360 }, spec.fields).angle).toBe(360);
+      expect(normalizeFormPatch({ angle: 0 }, spec.fields).angle).toBe(0);
+      expect(normalizeFormPatch({ angle: 370 }, spec.fields).angle).toBe(10);
+    }
+    // Elsewhere 360 and 0 look the same, so a full turn still wraps.
+    const door = { id: "o", type: "door", x: 0, y: 0, length: 90, angle: 0 } as Opening;
+    expect(normalizeFormPatch({ angle: 360 }, openingForm(door).fields).angle).toBe(0);
+  });
+
   it("parses numeric strings from plain-input fallbacks", () => {
     expect(normalizeFormPatch({ length: "42" }, fields).length).toBe(42);
   });
@@ -120,6 +156,102 @@ describe("openingForm", () => {
     expect(names).toContain("opens");
     expect(names).not.toContain("style");
     expect(names).not.toContain("slide");
+  });
+
+  it("offers Fixed on a window and not on a door (issue #218)", () => {
+    // A door that cannot open is a wall; offering it would only invite one.
+    const optsOf = (o: Opening) => {
+      const f = openingForm(o).fields.find((x) => x.name === "motion")!;
+      return (f.selector as { select: { options: { value: string }[] } }).select.options.map(
+        (x) => x.value,
+      );
+    };
+    expect(optsOf({ ...door, type: "window" } as Opening)).toContain("fixed");
+    expect(optsOf(door)).not.toContain("fixed");
+  });
+
+  it("asks for the sash's share only where there is a leftover pane (issue #218)", () => {
+    const win = { ...door, type: "window" } as Opening;
+    const names = (o: Opening) => openingForm(o).fields.map((x) => x.name);
+    expect(names({ ...win, sash: "single" } as Opening)).toContain("sashSpan");
+    // A double already splits the frame between its two leaves.
+    expect(names({ ...win, sash: "double" } as Opening)).not.toContain("sashSpan");
+    // Sliders, roll-ups and a fixed pane have nothing that swings.
+    expect(names({ ...win, motion: "slide" } as Opening)).not.toContain("sashSpan");
+    expect(names({ ...win, motion: "fixed" } as Opening)).not.toContain("sashSpan");
+  });
+
+  it("asks for a sill on a window, and nowhere else", () => {
+    const names = (o: Opening) => openingForm(o).fields.map((x) => x.name);
+    expect(names({ ...door, type: "window" } as Opening)).toContain("sill");
+    expect(names(door)).not.toContain("sill");
+    expect(names({ ...door, type: "passage" } as Opening)).not.toContain("sill");
+    expect(names({ ...door, type: "skylight" } as Opening)).not.toContain("sill");
+  });
+
+  it("keeps the default sill out of the YAML and 0 in it", () => {
+    const form = openingForm({ ...door, type: "window" } as Opening);
+    expect(form.data.sill).toBe(0.35);
+    expect(form.toPatch({ sill: 0.35 })).toEqual({ sill: undefined });
+    expect(form.toPatch({ sill: 0 })).toEqual({ sill: 0 });
+    expect(form.toPatch({ sill: 0.6 })).toEqual({ sill: 0.6 });
+    expect(openingForm({ ...door, type: "window", sill: 0 } as Opening).data.sill).toBe(0);
+  });
+
+  it("drops the sill when a window becomes something that has none", () => {
+    const form = openingForm({ ...door, type: "window", sill: 0 } as Opening);
+    expect(form.toPatch({ type: "door" })).toMatchObject({ type: "door", sill: undefined });
+    expect(form.toPatch({ type: "skylight" })).toMatchObject({ sill: undefined });
+    expect(form.toPatch({ type: "passage" })).toMatchObject({ sill: undefined });
+  });
+
+  it.each(["door", "passage", "skylight"] as const)("drops a hand-written sill when a %s becomes a window", (type) => {
+    const form = openingForm({ ...door, type, sill: 0.6 } as Opening);
+    expect(form.toPatch({ type: "window" })).toMatchObject({ type: "window", sill: undefined });
+  });
+
+  it("keeps the sill when a window stays a window", () => {
+    const form = openingForm({ ...door, type: "window", sill: 0.6 } as Opening);
+    expect(form.toPatch({ type: "window" })).not.toHaveProperty("sill");
+  });
+
+  it("names the field for the opening it is on (review of #218)", () => {
+    // Offered on doors as well — a sidelight door is ordinary — but a door's
+    // remainder is a panel, not glass, so the wording has to follow the type.
+    const win = openingForm({ ...door, type: "window", sash: "single" } as Opening);
+    const dr = openingForm({ ...door, sash: "single" } as Opening);
+    const f = (spec: ReturnType<typeof openingForm>) =>
+      spec.fields.find((x) => x.name === "sashSpan")!;
+    expect(f(win).label).toBe("Sash width");
+    expect(f(win).helper).toContain("glass");
+    expect(f(dr).label).toBe("Leaf width");
+    expect(f(dr).helper).toContain("panel");
+    expect(f(dr).helper).not.toContain("glass");
+  });
+
+  it("keeps a full-width sash and a swing motion out of the YAML (issue #218)", () => {
+    const form = openingForm({ ...door, type: "window", sash: "single" } as Opening);
+    expect(form.toPatch({ sashSpan: 1 })).toEqual({ sashSpan: undefined });
+    expect(form.toPatch({ sashSpan: 0.4 })).toEqual({ sashSpan: 0.4 });
+  });
+
+  it("drops the sash's share when the opening stops swinging (issue #218)", () => {
+    const win = { ...door, type: "window", sash: "single", sashSpan: 0.4 } as Opening;
+    const form = openingForm(win);
+    expect(form.toPatch({ motion: "fixed" })).toMatchObject({
+      motion: "fixed",
+      sashSpan: undefined,
+    });
+    expect(form.toPatch({ motion: "slide" })).toMatchObject({ sashSpan: undefined });
+    // A patch says only what changes, so "cleared" is the key present and
+    // undefined — while *absent* means the sash keeps the width it had. Still
+    // swinging is the second of those, and asserting it loosely would not
+    // tell the two apart.
+    expect("sashSpan" in form.toPatch({ motion: "swing" })).toBe(false);
+    // And a second sash leaves no remainder to describe.
+    const twoSash = form.toPatch({ sash: "double" });
+    expect("sashSpan" in twoSash).toBe(true);
+    expect(twoSash.sashSpan).toBeUndefined();
   });
 
   it("sliding opening shows slide + style, hides hinge; biparting hides slide", () => {
@@ -381,6 +513,9 @@ describe("openingForm — a hinged shutter's second panel (issue #159)", () => {
 
 describe("itemForm", () => {
   const item = { id: "i", entity: "light.a", kind: "light", x: 0, y: 0 } as FloorItem;
+  // What a real light publishes, including while it is off. The effects group
+  // is offered from this, not from the entity's domain.
+  const bulb = { state: "off", attributes: { supported_color_modes: ["onoff"] } };
 
   // The device panel is seven groups now rather than one form, but almost
   // every question below is about the panel as a whole — "is this control
@@ -390,7 +525,8 @@ describe("itemForm", () => {
   const groups = (
     it: FloorItem,
     deviceClass?: string,
-    badgeSource?: Parameters<typeof itemBadgeForm>[1]
+    badgeSource?: Parameters<typeof itemBadgeForm>[1],
+    entity?: Parameters<typeof itemEffectsForm>[2]
   ) =>
     [
       itemIdentityForm(it),
@@ -398,15 +534,16 @@ describe("itemForm", () => {
       itemShowStateForm(it),
       itemHasLabel(it) ? itemLabelForm(it) : undefined,
       itemBadgeForm(it, badgeSource),
-      itemEffectsForm(it, deviceClass),
+      itemEffectsForm(it, deviceClass, entity),
       itemBehaviourForm(it),
     ].filter((g): g is NonNullable<typeof g> => !!g);
   const itemForm = (
     it: FloorItem,
     deviceClass?: string,
-    badgeSource?: Parameters<typeof itemBadgeForm>[1]
+    badgeSource?: Parameters<typeof itemBadgeForm>[1],
+    entity?: Parameters<typeof itemEffectsForm>[2]
   ) => {
-    const gs = groups(it, deviceClass, badgeSource);
+    const gs = groups(it, deviceClass, badgeSource, entity);
     return {
       fields: gs.flatMap((g) => g.fields),
       data: Object.assign({}, ...gs.map((g) => g.data)) as Record<string, unknown>,
@@ -427,13 +564,13 @@ describe("itemForm", () => {
       ["name", "showName"], // 1. Identity — what it is
       ["entity", "attribute"], // 2. What it reads…
       ["showState"], //         …including whether its own state shows
-      ["labelPosition", "labelSize"], // 3. Label
-      ["badgeMode", "size", "angle"], // 4. Badge
+      ["labelPosition", "labelSize", "labelBreak", "disableLabelColor"], // 3. Label
+      ["badgeMode", "elevationFrom", "size", "angle"], // 4. Badge
       // 5. Colour and the readings list are hand-rolled rows, not ha-form
       //    fields, so they do not appear here — the editor slots them into
       //    their groups.
       // 6. Effects is absent: a plain sensor neither rings nor casts light.
-      ["hideWhenInactive", "tap_action", "hold_action", "double_tap_action"], // 7. Behaviour
+      ["hideWhenInactive", "tap_action", "moreInfoEntity", "hold_action", "double_tap_action"], // 7. Behaviour
     ]);
   });
 
@@ -444,6 +581,8 @@ describe("itemForm", () => {
       "glow",
       "glowRadius",
       "glowColor",
+      "strip",
+      "glowWidth",
     ]);
     expect(itemEffectsForm({ ...item, kind: "sensor", entity: "sensor.t" } as FloorItem)).toBeUndefined();
     // …and the Label group is skipped entirely while nothing labels the device.
@@ -455,17 +594,89 @@ describe("itemForm", () => {
     ).toBe(true);
   });
 
-  it("offers Cast light on lights only, with its controls behind the toggle (#6)", () => {
-    const names = (it: FloorItem) => itemForm(it).fields.map((x) => x.name);
-    expect(names(item)).toContain("glow");
+  it("offers Cast light when the entity can be on, with its controls behind the toggle (#6)", () => {
+    const names = (it: FloorItem, entity?: Parameters<typeof itemEffectsForm>[2]) =>
+      itemForm(it, undefined, undefined, entity).fields.map((x) => x.name);
+    const offLight = { state: "off", attributes: { supported_color_modes: ["onoff"] } };
+    expect(names(item, offLight)).toContain("glow");
     // Radius/colour would be noise on a device that isn't casting yet.
-    expect(names(item)).not.toContain("glowRadius");
+    expect(names(item, offLight)).not.toContain("glowRadius");
+    // Colour modes stay published while the bulb is unavailable.
+    expect(
+      names(item, { state: "unavailable", attributes: { supported_color_modes: ["brightness"] } })
+    ).toContain("glow");
     const lit = { ...item, glow: true } as FloorItem;
-    expect(names(lit)).toContain("glowRadius");
-    expect(names(lit)).toContain("glowColor");
-    expect(itemForm(lit).data.glowRadius).toBe(DEFAULT_GLOW_RADIUS);
-    // A sensor has no colour to cast, so it is never offered.
-    expect(names({ ...item, kind: "sensor", entity: "sensor.temp" } as FloorItem)).not.toContain("glow");
+    expect(names(lit, offLight)).toContain("glowRadius");
+    expect(names(lit, offLight)).toContain("glowColor");
+    expect(itemForm(lit, undefined, undefined, offLight).data.glowRadius).toBe(DEFAULT_GLOW_RADIUS);
+    // A switch publishes no colour modes. On and off are the signal the pool reads.
+    const sw = { ...item, kind: "switch", entity: "switch.lamp" } as FloorItem;
+    const plug = { state: "off", attributes: {} };
+    expect(names(sw, plug)).toContain("glow");
+    expect(names(sw, plug)).not.toContain("glowRadius");
+    expect(names(sw, plug)).not.toContain("ripple");
+    expect(names(sw, { state: "on", attributes: { device_class: "outlet" } })).toContain("glow");
+    const litSwitch = { ...sw, glow: true } as FloorItem;
+    expect(names(litSwitch, plug)).toContain("glowRadius");
+    expect(names(litSwitch, plug)).toContain("glowColor");
+    expect(itemForm(litSwitch, undefined, undefined, plug).data.glowRadius).toBe(DEFAULT_GLOW_RADIUS);
+    // A sensor's reading is not an on-state, so it is never offered.
+    const sensor = { ...item, kind: "sensor", entity: "sensor.temp" } as FloorItem;
+    const reading = { state: "21.5", attributes: { unit_of_measurement: "°C", device_class: "temperature" } };
+    expect(names(sensor, reading)).not.toContain("glow");
+    expect(
+      itemEffectsForm({ ...item, kind: "sensor", entity: "sensor.t" } as FloorItem, undefined, {
+        state: "on",
+        attributes: { device_class: "motion" },
+      })
+    ).toBeUndefined();
+    // A pool already turned on stays editable after the entity drops out.
+    expect(names(litSwitch)).toContain("glow");
+  });
+
+  it("narrows a cast light into a spot's cone and back (#388)", () => {
+    const lamp = { ...item, glow: true } as FloorItem;
+    const fields = (it: FloorItem) => itemEffectsForm(it)!.fields.map((f) => f.name);
+    // A pool all round offers the width; the direction waits until it narrows.
+    expect(fields(lamp)).toContain("glowWidth");
+    expect(fields(lamp)).not.toContain("glowDirection");
+    expect(itemEffectsForm(lamp)!.data).toMatchObject({ glowWidth: 360, glowDirection: 0 });
+    expect(itemEffectsForm(lamp)!.toPatch({ glowWidth: 60 })).toEqual({ glowWidth: 60 });
+
+    const spot = { ...lamp, glowWidth: 60, glowDirection: 135 } as FloorItem;
+    expect(fields(spot)).toEqual(expect.arrayContaining(["glowWidth", "glowDirection"]));
+    // Opened back to 360°, it is the ordinary pool again, with no keys left.
+    expect(itemEffectsForm(spot)!.toPatch({ glowWidth: 360 })).toEqual({
+      glowWidth: undefined,
+      glowDirection: undefined,
+    });
+    // A strip has a direction of its own, so it offers no cone.
+    expect(fields({ ...spot, stripLength: 200 } as FloorItem)).not.toContain("glowWidth");
+  });
+
+  it("turns a cast light into an LED strip and back (#298)", () => {
+    const lamp = { ...item, glow: true } as FloorItem;
+    const fields = (it: FloorItem) => itemEffectsForm(it)!.fields.map((f) => f.name);
+    // The run's own settings wait behind the toggle.
+    expect(fields(lamp)).toContain("strip");
+    expect(fields(lamp)).not.toContain("stripLength");
+    expect(itemEffectsForm(lamp)!.toPatch({ strip: true })).toEqual({ stripLength: DEFAULT_STRIP_LENGTH });
+
+    const run = { ...lamp, stripLength: 240, stripAngle: 90, stripSide: "left" } as FloorItem;
+    expect(fields(run)).toEqual(expect.arrayContaining(["stripLength", "stripAngle", "stripSide"]));
+    expect(itemEffectsForm(run)!.data).toMatchObject({ strip: true, stripLength: 240, stripSide: "left" });
+    // An unset side reads "auto", not "both", and choosing Auto unsets it
+    // again, so a drag may still pick (second review on #372).
+    expect(itemEffectsForm(lamp)!.data.stripSide).toBe("auto");
+    expect(itemEffectsForm(run)!.toPatch({ stripSide: "auto" })).toEqual({ stripSide: undefined });
+    expect(itemEffectsForm(run)!.toPatch({ stripSide: "both" })).toEqual({ stripSide: "both" });
+    // Off clears the run, so the device is a point lamp again — not one with
+    // a stale length waiting to come back.
+    expect(itemEffectsForm(run)!.toPatch({ strip: false })).toEqual({
+      stripLength: undefined,
+      stripAngle: undefined,
+      stripSide: undefined,
+    });
   });
 
   it("offers Ripple on detecting devices only, sized behind the toggle (#127, #202)", () => {
@@ -488,7 +699,7 @@ describe("itemForm", () => {
     const ringed = { ...motion, display: "iconRipple" } as FloorItem;
     expect(names(ringed, "motion")).toContain("rippleSize");
     // A ring set on something else still reads back, so toPatch keeps it.
-    expect(itemForm({ ...item, display: "iconRipple" } as FloorItem).data.ripple).toBe(true);
+    expect(itemForm({ ...item, display: "iconRipple" } as FloorItem, undefined, undefined, bulb).data.ripple).toBe(true);
   });
 
   it("offers Show name, and Label size only while a label line renders (#61, #59)", () => {
@@ -520,14 +731,14 @@ describe("itemForm", () => {
     expect(names(item)).not.toContain("labelPosition");
   });
 
-  it("offers the three label positions, keeping the default out of the YAML (#180)", () => {
+  it("offers the label positions, keeping the default out of the YAML (#180)", () => {
     const labelled = { ...item, showName: true } as FloorItem;
     const form = itemForm(labelled);
     const field = form.fields.find((x) => x.name === "labelPosition")!;
     const opts = (field.selector as { select: { options: { value: string }[] } }).select.options.map(
       (o) => o.value
     );
-    expect(opts).toEqual(["below", "left", "right"]);
+    expect(opts).toEqual(["below", "above", "left", "right", "auto"]);
     expect(form.data.labelPosition).toBe("below");
     expect(
       itemForm({ ...labelled, labelPosition: "left" } as FloorItem).data.labelPosition
@@ -535,10 +746,40 @@ describe("itemForm", () => {
     // Below is the default, so it is not worth writing down.
     expect(form.toPatch({ labelPosition: "below" }).labelPosition).toBeUndefined();
     expect(form.toPatch({ labelPosition: "right" }).labelPosition).toBe("right");
+    expect(form.toPatch({ labelPosition: "auto" }).labelPosition).toBe("auto");
+    expect(
+      itemForm({ ...labelled, labelPosition: "above" } as FloorItem).data.labelPosition
+    ).toBe("above");
     // A hand-edited junk value reads back as what it renders as.
     expect(
-      itemForm({ ...labelled, labelPosition: "above" } as unknown as FloorItem).data.labelPosition
+      itemForm({ ...labelled, labelPosition: "atop" } as unknown as FloorItem).data.labelPosition
     ).toBe("below");
+  });
+
+  it("asks which entity a more-info tap opens", () => {
+    const names = (it: FloorItem) => itemForm(it).fields.map((x) => x.name);
+    // A sensor's tap already opens more-info, so the target is asked up front.
+    const sensor = { ...item, entity: "sensor.temp", kind: "sensor" } as FloorItem;
+    expect(names(sensor)).toContain("moreInfoEntity");
+    expect(itemForm(sensor).data.moreInfoEntity).toBe("");
+    // A light toggles, so the question waits until the tap is more-info.
+    expect(names(item)).not.toContain("moreInfoEntity");
+    const info = { ...item, tap_action: { action: "more-info", entity: "light.shelf" } } as FloorItem;
+    expect(names(info)).toContain("moreInfoEntity");
+    expect(itemForm(info).data.moreInfoEntity).toBe("light.shelf");
+    // Picking a target writes it onto the tap, including a sensor that had none stored.
+    expect(itemForm(sensor).toPatch({ moreInfoEntity: "light.shelf" }).tap_action).toEqual({
+      action: "more-info",
+      entity: "light.shelf",
+    });
+    // Clearing it on a sensor returns to the default, which already opens this device.
+    expect(
+      itemForm({ ...sensor, tap_action: { action: "more-info", entity: "light.shelf" } } as FloorItem).toPatch({
+        moreInfoEntity: undefined,
+      }).tap_action
+    ).toBeUndefined();
+    // A light told to open more-info keeps that after the target is cleared.
+    expect(itemForm(info).toPatch({ moreInfoEntity: undefined }).tap_action).toEqual({ action: "more-info" });
   });
 
   it("offers the three action fields with behavior-preserving defaults", () => {
@@ -556,7 +797,7 @@ describe("itemForm", () => {
   });
 
   it("data presents effective defaults", () => {
-    const d = itemForm(item).data;
+    const d = itemForm(item, undefined, undefined, bulb).data;
     expect(d.badgeMode).toBe("icon");
     expect(d.ripple).toBe(false);
     expect(d.showState).toBe(false);
@@ -611,8 +852,8 @@ describe("itemForm", () => {
     expect(mode({ display: "ripple", badgeContent: "icon" })).toBe("none");
     expect(mode({ display: "iconRipple", iconAnimation: "spin" })).toBe("spin");
     // The ring is read off `display` alone.
-    expect(itemForm({ ...item, display: "iconRipple" } as FloorItem).data.ripple).toBe(true);
-    expect(itemForm({ ...item, display: "ripple" } as FloorItem).data.ripple).toBe(true);
+    expect(itemForm({ ...item, display: "iconRipple" } as FloorItem, undefined, undefined, bulb).data.ripple).toBe(true);
+    expect(itemForm({ ...item, display: "ripple" } as FloorItem, undefined, undefined, bulb).data.ripple).toBe(true);
   });
 
   it("expands the merged dropdown back into display/animation/content (#127)", () => {
@@ -644,6 +885,56 @@ describe("itemForm", () => {
     // Unrelated edits pass through untouched, in whichever group owns them.
     expect(f.toPatch({ size: 40 })).toEqual({ size: 40 });
     expect(f.toPatch({ size: 40, badgeMode: "value" }).size).toBe(40);
+  });
+
+  describe("Badge shows Picture (#420)", () => {
+    const person = { ...item, entity: "person.someone", kind: "sensor" } as FloorItem;
+    const options = (it: FloorItem) =>
+      (itemBadgeForm(it).fields.find((x) => x.name === "badgeMode")!.selector as {
+        select: { options: { value: string }[] };
+      }).select.options.map((o) => o.value);
+    const names = (it: FloorItem) => itemBadgeForm(it).fields.map((x) => x.name);
+
+    it("is offered on presence entities, before Nothing", () => {
+      expect(options(person)).toEqual(["icon", "spin", "pulse", "value", "picture", "none"]);
+      expect(options({ ...person, entity: "device_tracker.phone" } as FloorItem)).toContain("picture");
+    });
+
+    it("is offered wherever the device already shows one, so the menu can name it", () => {
+      expect(options({ ...item, badgeContent: "picture" } as FloorItem)).toContain("picture");
+      expect(options({ ...item, picture: "/local/guest.png" } as FloorItem)).toContain("picture");
+      expect(itemBadgeForm({ ...item, badgeContent: "picture" } as FloorItem).data.badgeMode).toBe("picture");
+    });
+
+    it("writes badgeContent: picture and leaves the stored animation alone", () => {
+      expect(itemBadgeForm(person).toPatch({ badgeMode: "picture" })).toEqual({
+        badgeContent: "picture",
+        display: "badge",
+        showIcon: undefined,
+      });
+    });
+
+    it("keeps the picture when the ring is toggled, on any domain", () => {
+      // The Effects group re-derives the badge keys from the item; a picture
+      // badge hand-written onto a motion sensor must not become an icon.
+      const ring = { ...item, entity: "binary_sensor.hall", kind: "binary_sensor", badgeContent: "picture" } as FloorItem;
+      const patch = itemEffectsForm(ring, "motion")!.toPatch({ ripple: true });
+      expect(patch.badgeContent).toBe("picture");
+      expect(patch.display).toBe("iconRipple");
+      expect(patch.iconAnimation).toBeUndefined();
+    });
+
+    it("offers a Picture URL field only while the badge shows a picture", () => {
+      expect(names(person)).not.toContain("picture");
+      const pic = { ...person, badgeContent: "picture" } as FloorItem;
+      expect(names(pic)).toContain("picture");
+      expect(itemBadgeForm(pic).data.picture).toBe("");
+      expect(itemBadgeForm(pic).toPatch({ picture: "/local/guest.png" })).toEqual({ picture: "/local/guest.png" });
+      // Cleared, it is no key at all, so the entity's own picture shows again.
+      expect(itemBadgeForm({ ...pic, picture: "/local/guest.png" }).toPatch({ picture: "" })).toEqual({
+        picture: undefined,
+      });
+    });
   });
 
   // Issue #136: which of a device's two entities the value badge reads.
@@ -733,6 +1024,59 @@ describe("itemForm", () => {
       expect(itemForm(plug).toPatch({ badgeEntity: "0" }).badgeEntity).toBe(0);
       expect(itemForm(plug).toPatch({ badgeEntity: "2" }).badgeEntity).toBe(2);
       expect(itemForm(plug).toPatch({ badgeEntity: "primary" }).badgeEntity).toBe("primary");
+    });
+  });
+
+  // Issue #452: how many decimals a value badge prints.
+  describe("Badge decimals (#452)", () => {
+    const thermostat = {
+      ...item,
+      entity: "climate.hall",
+      kind: "climate",
+      badgeContent: "value",
+    } as FloorItem;
+    const names = (it: FloorItem) => itemForm(it).fields.map((x) => x.name);
+
+    it("appears only while the badge shows a value", () => {
+      expect(names(thermostat)).toContain("badgeDecimals");
+      // No second reading needed, unlike "Badge reads".
+      expect(names(thermostat)).not.toContain("badgeEntity");
+      expect(names({ ...thermostat, badgeContent: "icon" } as FloorItem)).not.toContain("badgeDecimals");
+      expect(names({ ...thermostat, badgeContent: "none" } as FloorItem)).not.toContain("badgeDecimals");
+      expect(names({ ...thermostat, display: "ripple" } as FloorItem)).not.toContain("badgeDecimals");
+    });
+
+    it("sits after the reading choice and before the size", () => {
+      const fields = itemBadgeForm({ ...thermostat, secondaryEntity: "sensor.t" } as FloorItem)
+        .fields.map((f) => f.name);
+      expect(fields).toEqual(["badgeMode", "badgeEntity", "badgeDecimals", "elevationFrom", "size", "angle"]);
+    });
+
+    it("offers the default, the entity's precision and 0..3", () => {
+      const field = itemForm(thermostat).fields.find((x) => x.name === "badgeDecimals")!;
+      const opts = (field.selector as { select: { options: { value: string }[] } }).select.options;
+      expect(opts.map((o) => o.value)).toEqual(["default", "auto", "0", "1", "2", "3"]);
+    });
+
+    it("opens on what the badge draws", () => {
+      const data = (badgeDecimals: unknown) =>
+        itemForm({ ...thermostat, badgeDecimals } as FloorItem).data.badgeDecimals;
+      expect(data(undefined)).toBe("default");
+      expect(data(1)).toBe("1");
+      expect(data(0)).toBe("0");
+      expect(data("auto")).toBe("auto");
+      // A value the badge ignores reads as the default it actually draws.
+      expect(data(7)).toBe("default");
+      expect(data("1")).toBe("default");
+    });
+
+    it("stores a number, 'auto', or no key at all for the default", () => {
+      const patch = (badgeDecimals: string) => itemForm(thermostat).toPatch({ badgeDecimals });
+      expect(patch("1").badgeDecimals).toBe(1);
+      expect(patch("0").badgeDecimals).toBe(0);
+      expect(patch("auto").badgeDecimals).toBe("auto");
+      const cleared = patch("default");
+      expect("badgeDecimals" in cleared && cleared.badgeDecimals !== undefined).toBe(false);
     });
   });
 
@@ -882,9 +1226,15 @@ describe("areaForm", () => {
 });
 
 describe("textForm / furnitureForm / trackerForm", () => {
-  it("text field is required (empty stays empty, not undefined)", () => {
-    const form = textForm({ id: "t", x: 0, y: 0, text: "hi" });
-    expect(form.fields.find((x) => x.name === "text")!.required).toBe(true);
+  it("text is required while nothing else fills the label (issue #225)", () => {
+    const req = (t: Partial<FloorText>) =>
+      textForm({ id: "t", x: 0, y: 0, text: "hi", ...t } as FloorText).fields.find(
+        (x) => x.name === "text"
+      )!.required;
+    // No entity: words are the only thing that can be on screen.
+    expect(req({})).toBe(true);
+    // A bound reading fills it, so the words become an optional prefix.
+    expect(req({ entity: "sensor.pv" })).toBe(false);
   });
 
   it("furniture type options carry human labels", () => {
@@ -932,10 +1282,187 @@ describe("textForm / furnitureForm / trackerForm", () => {
     expect(form.data).toMatchObject({ hand: "right", entity: "binary_sensor.x" });
   });
 
+  // Issue #284: furniture answers tap, hold and double-tap like a room does.
+  it("furniture offers all three action fields, on every piece", () => {
+    // Not gated on an entity or on `goToFloor`: a piece with neither can still
+    // navigate or call a service, and requiring one first would rule that out.
+    const form = furnitureForm({ id: "f", type: "table", x: 0, y: 0, w: 10, h: 10 } as never);
+    const names = form.fields.map((x) => x.name);
+    for (const n of ["tap_action", "hold_action", "double_tap_action"]) {
+      expect(names).toContain(n);
+      // `none` as the stated default, so the field never claims the card will
+      // do something a piece with no action configured does not do.
+      expect(form.fields.find((x) => x.name === n)!.selector).toEqual({
+        ui_action: { default_action: "none" },
+      });
+    }
+  });
+
+  it("furniture warns that a tap replaces the floor change, but only on a staircase", () => {
+    const helper = (extra: Record<string, unknown>) =>
+      furnitureForm({ id: "f", type: "stairs", x: 0, y: 0, w: 10, h: 10, ...extra } as never)
+        .fields.find((x) => x.name === "tap_action")!.helper;
+    // Nothing to replace on an ordinary piece — saying otherwise would
+    // describe a staircase this is not.
+    expect(helper({})).toBeUndefined();
+    expect(helper({ goToFloor: "up" })).toContain("Replaces the floor change");
+  });
+
+  it("furniture leaves an unconfigured action unset rather than inventing one", () => {
+    // `undefined` is what `furnitureActionForGesture` reads as "whatever it did
+    // before actions existed" — a default written into the form here would turn
+    // every ordinary piece into a configured one on the first save.
+    const d = furnitureForm({ id: "f", type: "table", x: 0, y: 0, w: 10, h: 10 } as never).data;
+    expect(d.tap_action).toBeUndefined();
+    expect(d.hold_action).toBeUndefined();
+    expect(d.double_tap_action).toBeUndefined();
+  });
+
+  it("furniture carries stored actions back into the form", () => {
+    const d = furnitureForm({
+      id: "f",
+      type: "stairs",
+      x: 0,
+      y: 0,
+      w: 10,
+      h: 10,
+      goToFloor: "up",
+      tap_action: { action: "more-info", entity: "light.shelf" },
+      hold_action: { action: "toggle" },
+      double_tap_action: { action: "none" },
+    } as never).data;
+    expect(d).toMatchObject({
+      goToFloor: "up",
+      tap_action: { action: "more-info", entity: "light.shelf" },
+      hold_action: { action: "toggle" },
+      // `none` round-trips as itself: it is a configured action, and the card
+      // reads it as "stop changing floor on tap".
+      double_tap_action: { action: "none" },
+    });
+  });
+
+  it("furniture keeps an action through the patch that clears goToFloor", () => {
+    // `toPatch` rewrites the empty floor option to `undefined`; it must not
+    // take the actions with it.
+    const { toPatch } = furnitureForm({
+      id: "f",
+      type: "stairs",
+      x: 0,
+      y: 0,
+      w: 10,
+      h: 10,
+    } as never);
+    const out = toPatch({ goToFloor: "", tap_action: { action: "toggle" } } as never);
+    expect(out.goToFloor).toBeUndefined();
+    expect(out.tap_action).toEqual({ action: "toggle" });
+  });
+
+  it("furniture toPatch normalizes visibility array", () => {
+    const form = furnitureForm({ id: "f", type: "table", x: 0, y: 0, w: 10, h: 10 } as never);
+    expect(form.toPatch({ visibility: [] } as never).visibility).toBeUndefined();
+    expect(form.toPatch({ visibility: [{ condition: "state", entity: "car.1", state: "home" }] } as never).visibility)
+      .toEqual([{ condition: "state", entity: "car.1", state: "home" }]);
+  });
+
+  // Issue #362: the round action icon can be hidden.
+  it("furniture offers the action icon toggle only once there is an action to show", () => {
+    const names = (extra: Record<string, unknown>) =>
+      furnitureForm({ id: "f", type: "table", x: 0, y: 0, w: 10, h: 10, ...extra } as never)
+        .fields.map((x) => x.name);
+    expect(names({})).not.toContain("showIcon");
+    expect(names({ goToFloor: "up" })).toContain("showIcon");
+    expect(names({ tap_action: { action: "more-info" } })).toContain("showIcon");
+    expect(names({ hold_action: { action: "toggle" } })).toContain("showIcon");
+    expect(names({ double_tap_action: { action: "toggle" } })).toContain("showIcon");
+  });
+
+  it("furniture writes the action icon down only when it is switched off", () => {
+    const piece = { id: "f", type: "table", x: 0, y: 0, w: 10, h: 10, tap_action: { action: "toggle" } };
+    const form = furnitureForm(piece as never);
+    expect(form.data.showIcon).toBe(true);
+    expect(furnitureForm({ ...piece, showIcon: false } as never).data.showIcon).toBe(false);
+    expect(form.toPatch({ showIcon: false } as never)).toEqual({ showIcon: false });
+    // On is the default, so turning it back on clears the key.
+    expect(form.toPatch({ showIcon: true } as never)).toEqual({ showIcon: undefined });
+  });
+
+  it("areaForm exposes zoneKind data and patches it", () => {
+    const form = areaForm({ id: "a", points: [], zoneKind: "lawn" } as never);
+    expect(form.data.zoneKind).toBe("lawn");
+    expect(form.toPatch({ zoneKind: "lawn" } as never)).toEqual({ zoneKind: "lawn" });
+    expect(form.toPatch({ zoneKind: "indoor" } as never)).toEqual({ zoneKind: undefined });
+  });
+
+  it("areaForm names the object a room, keeping the zone kinds as its types (issue #432)", () => {
+    const field = areaForm({ id: "a", points: [] } as never).fields.find((x) => x.name === "zoneKind")!;
+    expect(field.label).toBe("Room type");
+    const opts = (field.selector as { select: { options: { value: string; label: string }[] } }).select.options;
+    expect(opts[0]).toEqual({ value: "indoor", label: "Indoor" });
+    expect(opts.map((o) => o.value)).toEqual(["indoor", "lawn", "patio", "pool", "terrace", "driveway", "garden", "courtyard"]);
+    const zoomed = itemGroup7aForm({ id: "i", kind: "sensor", x: 0, y: 0 } as FloorItem).fields
+      .find((x) => x.name === "showOnlyWhenZoomed")!;
+    expect(zoomed.label).toBe("Only show when zoomed into its room");
+    // Home Assistant's own area keeps its name; the switch lives on the room.
+    const scoped = itemEntityForm({ id: "i", kind: "sensor", x: 0, y: 0 } as FloorItem, {
+      name: "Kitchen",
+      entities: ["sensor.k"],
+    }).fields.find((x) => x.name === "entity")!;
+    expect(scoped.helper).toBe("Only entities in the Kitchen area — turn off “Filter entities” on the room to see all");
+  });
+
+  it("floorImageForm exposes isOutdoor data and patches it", () => {
+    const form = floorImageForm({ id: "f", name: "Courtyard", isOutdoor: true } as never);
+    expect(form.data.isOutdoor).toBe(true);
+    expect(form.toPatch({ isOutdoor: true } as never)).toEqual({ isOutdoor: true });
+    expect(form.toPatch({ isOutdoor: false } as never)).toEqual({ isOutdoor: undefined });
+  });
+
+
   it("non-sectional furniture has no chaise-side field or data", () => {
     const form = furnitureForm({ id: "f", type: "table", x: 0, y: 0, w: 10, h: 10 } as never);
     expect(form.fields.map((x) => x.name)).not.toContain("hand");
     expect("hand" in form.data).toBe(false);
+  });
+});
+
+describe("field suffixes say what the value is measured in (issue #431)", () => {
+  const unit = (spec: { fields: FormField[] } | undefined, name: string) =>
+    (spec!.fields.find((x) => x.name === name)!.selector.number as { unit_of_measurement?: string })
+      .unit_of_measurement;
+  const wall = { id: "w", x1: 0, y1: 0, x2: 1, y2: 1 };
+  const item = { id: "i", kind: "sensor", x: 0, y: 0, entity: "sensor.t" } as FloorItem;
+  const motion = { id: "m", kind: "binary_sensor", x: 0, y: 0, entity: "binary_sensor.m", display: "iconRipple" } as FloorItem;
+  const text = { id: "t", x: 0, y: 0, text: "hi" } as FloorText;
+  const area = { id: "a", points: [] } as unknown as Area;
+  const plan = (overlayScale?: "plan" | "fixed") =>
+    ({ type: "t", width: 1000, height: 600, overlayScale }) as FloorplanCardConfig;
+
+  it("canvas measures always say units", () => {
+    expect(unit(wallForm(wall), "thickness")).toBe("units");
+    expect(unit(wallForm(wall), "height")).toBe("units");
+    expect(unit(trackerForm({ id: "t", x: 0, y: 0, w: 20, h: 20 } as Tracker), "dotSize")).toBe("units");
+  });
+
+  it("the minimum card width is screen pixels whatever the overlay scale", () => {
+    expect(unit(projectDisplayForm(plan("plan")), "overlayMinWidth")).toBe("px");
+  });
+
+  it("overlay measures say units under overlayScale: plan", () => {
+    expect(unit(itemLabelForm(item, "plan"), "labelSize")).toBe("units");
+    expect(unit(itemBadgeForm(item, undefined, "plan"), "size")).toBe("units");
+    expect(unit(itemEffectsForm(motion, "motion", undefined, "plan"), "rippleSize")).toBe("units");
+    expect(unit(textForm(text, undefined, "plan"), "size")).toBe("units");
+    expect(unit(areaForm(area, "plan"), "labelSize")).toBe("units");
+  });
+
+  it("overlay measures say px under overlayScale: fixed, and when it is absent", () => {
+    for (const scale of ["fixed", undefined] as const) {
+      expect(unit(itemLabelForm(item, scale), "labelSize")).toBe("px");
+      expect(unit(itemBadgeForm(item, undefined, scale), "size")).toBe("px");
+      expect(unit(itemEffectsForm(motion, "motion", undefined, scale), "rippleSize")).toBe("px");
+      expect(unit(textForm(text, undefined, scale), "size")).toBe("px");
+      expect(unit(areaForm(area, scale), "labelSize")).toBe("px");
+    }
   });
 });
 
@@ -952,6 +1479,19 @@ describe("wallForm / projectForm / floorImageForm", () => {
     expect(form.toPatch({ thickness: 5 })).toEqual({ thickness: 5 });
   });
 
+  it("wall kind rests at Wall and writes down only a railing (issue #182)", () => {
+    const form = wallForm({ id: "w", x1: 0, y1: 0, x2: 1, y2: 1 });
+    expect(form.data.kind).toBe("wall");
+    expect(form.fields.map((f) => f.name)).toContain("kind");
+    expect(form.toPatch({ kind: "railing" })).toEqual({ kind: "railing" });
+    expect(form.toPatch({ kind: "wall" })).toEqual({ kind: undefined });
+    // Untouched fields stay out of the patch.
+    expect(form.toPatch({ x1: 5 })).toEqual({ x1: 5 });
+    expect(wallForm({ id: "w", x1: 0, y1: 0, x2: 1, y2: 1, kind: "railing" }).data.kind).toBe(
+      "railing"
+    );
+  });
+
   it("wall reflects a custom thickness in its data", () => {
     const d = wallForm({ id: "w", x1: 0, y1: 0, x2: 1, y2: 1, thickness: 10 }).data;
     expect(d.thickness).toBe(10);
@@ -964,6 +1504,20 @@ describe("wallForm / projectForm / floorImageForm", () => {
     expect((field.selector.number as { max: number }).max).toBe(MAX_SKIN_WALL_WIDTH);
   });
 
+  it("wall reflects a custom height in its data and patches it", () => {
+    const form = wallForm({ id: "w", x1: 0, y1: 0, x2: 1, y2: 1, height: 120 });
+    expect(form.data.height).toBe(120);
+    expect(form.toPatch({ height: 120 })).toEqual({ height: 120 });
+    expect(form.toPatch({ height: undefined })).toEqual({ height: undefined });
+  });
+
+  it("wall's height slider is capped at MAX_WALL_HEIGHT", () => {
+    const field = wallForm({ id: "w", x1: 0, y1: 0, x2: 1, y2: 1 }).fields.find(
+      (f) => f.name === "height"
+    )!;
+    expect((field.selector.number as { max: number }).max).toBe(MAX_WALL_HEIGHT);
+  });
+
   it("project fields are required numbers with min 1", () => {
     const form = projectForm({ type: "t", width: 1000, height: 600 } as FloorplanCardConfig);
     const width = form.fields.find((x) => x.name === "width")!;
@@ -971,12 +1525,120 @@ describe("wallForm / projectForm / floorImageForm", () => {
     expect((width.selector.number as { min: number }).min).toBe(1);
   });
 
+  it("rests both orientation overrides at \"same as above\" (issue #237)", () => {
+    const form = projectDisplayForm({ type: "t", width: 1000, height: 600 } as FloorplanCardConfig);
+    expect(form.data.rotationPortrait).toBe("");
+    expect(form.data.rotationLandscape).toBe("");
+    // Back to "same as above" clears the override.
+    expect(form.toPatch({ rotationPortrait: "" })).toEqual({ rotationPortrait: undefined });
+    expect(form.toPatch({ rotationPortrait: "270" })).toEqual({ rotationPortrait: 270 });
+    // 0 is kept, unlike `rotation` — on a rotated plan it is a real answer.
+    expect(form.toPatch({ rotationLandscape: "0" })).toEqual({ rotationLandscape: 0 });
+  });
+
+  it("reads an override written with no value as unset, not 0°", () => {
+    // `rotationPortrait:` in YAML parses to null. Shown as 0° the editor would
+    // not just display the wrong thing — saving this panel would write that 0
+    // back as a real override, turning a stray empty key into an instruction
+    // the plan never had. Same `== null` reasoning as resolvePlanRotation.
+    const form = projectDisplayForm({
+      type: "t",
+      width: 1000,
+      height: 600,
+      rotation: 270,
+      rotationPortrait: null,
+      rotationLandscape: null,
+    } as unknown as FloorplanCardConfig);
+    expect(form.data.rotationPortrait).toBe("");
+    expect(form.data.rotationLandscape).toBe("");
+    // The base angle is untouched by the stray key.
+    expect(form.data.rotation).toBe("270");
+  });
+
+  it("shows an override the config already has (issue #237)", () => {
+    const form = projectDisplayForm({
+      type: "t",
+      width: 1000,
+      height: 600,
+      rotation: 270,
+      rotationLandscape: 0,
+    } as FloorplanCardConfig);
+    expect(form.data.rotation).toBe("270");
+    expect(form.data.rotationLandscape).toBe("0");
+    expect(form.data.rotationPortrait).toBe("");
+  });
+
+  it("offers the zoom controls only while a tap still zooms (issue #222)", () => {
+    const area = { id: "a", points: [{ x: 0, y: 0 }] } as Area;
+    expect(areaForm(area).fields.map((x) => x.name)).toContain("fitZoom");
+    // Its own tap_action has replaced the zoom, so a zoom level would be a
+    // number that does nothing.
+    const acting = { ...area, tap_action: { action: "toggle" } } as Area;
+    const names = areaForm(acting).fields.map((x) => x.name);
+    expect(names).not.toContain("fitZoom");
+    expect(names).not.toContain("zoom");
+  });
+
+  it("shows the slider only once the room has stopped fitting (issue #222)", () => {
+    const area = { id: "a", points: [{ x: 0, y: 0 }] } as Area;
+    // Fitting: the toggle is on and there is no number to show.
+    const fitted = areaForm(area);
+    expect(fitted.data.fitZoom).toBe(true);
+    expect(fitted.fields.map((x) => x.name)).not.toContain("zoom");
+    // Chosen: the toggle is off and the slider shows what was chosen.
+    const chosen = areaForm({ ...area, zoom: 8 } as Area);
+    expect(chosen.data.fitZoom).toBe(false);
+    expect(chosen.fields.map((x) => x.name)).toContain("zoom");
+    expect(chosen.data.zoom).toBe(8);
+  });
+
+  it("lets a room pick an explicit 4, which the old sentinel could not (review of #222)", () => {
+    // The bug this shape replaces: "fit" and an explicit 4 were the same
+    // slider position, so a room whose fit is 1.15 — the ordinary case, and
+    // the one the feature exists for — could never be told to zoom to 4.
+    const area = { id: "a", points: [{ x: 0, y: 0 }], zoom: 4 } as Area;
+    const form = areaForm(area);
+    expect(form.data.fitZoom).toBe(false);
+    expect(form.data.zoom).toBe(4);
+    // And 4 survives a round trip instead of being stripped as a default.
+    expect(form.toPatch({ zoom: 4 })).toEqual({ zoom: 4 });
+  });
+
+  it("keeps the fit toggle itself out of the config (issue #222)", () => {
+    const form = areaForm({ id: "a", points: [{ x: 0, y: 0 }], zoom: 8 } as Area);
+    // Turning the fit back on clears the number; the toggle never lands.
+    expect(form.toPatch({ fitZoom: true })).toEqual({ zoom: undefined });
+    // Turning it off leaves a real value behind for the slider to show.
+    expect(form.toPatch({ fitZoom: false })).toEqual({ zoom: MAX_AREA_ZOOM_FIT });
+    for (const p of [{ fitZoom: true }, { fitZoom: false }])
+      expect("fitZoom" in form.toPatch(p)).toBe(false);
+  });
+
+  it("keeps a zoomed overlay scale of 1 out of the YAML (issue #222)", () => {
+    const cfg = { type: "t", width: 1000, height: 600 } as FloorplanCardConfig;
+    const form = projectDisplayForm(cfg);
+    expect(form.data.zoomedOverlayScale).toBe(DEFAULT_ZOOMED_OVERLAY_SCALE);
+    expect(form.toPatch({ zoomedOverlayScale: 1 })).toEqual({ zoomedOverlayScale: undefined });
+    expect(form.toPatch({ zoomedOverlayScale: 1.5 })).toEqual({ zoomedOverlayScale: 1.5 });
+  });
+
   it("rotation lives in the bottom-row display form, defaults to 0°, and patches as a number", () => {
     const form = projectDisplayForm({ type: "t", width: 1000, height: 600 } as FloorplanCardConfig);
     expect(form.fields.map((x) => x.name)).toEqual([
+      "view",
+      "appearance",
+      "showViewControls",
+      "showExport",
       "rotation",
+      "rotationPortrait",
+      "rotationLandscape",
       "overlayScale",
       "compactHeader",
+      "zoomedOverlayAuto",
+      "zoomedOverlayScale",
+      "roomFocusControls",
+      "roomFocusInterval",
+      "zoomControls",
       "offlineStyle",
     ]);
     expect(form.data.rotation).toBe("0");
@@ -1063,6 +1725,18 @@ describe("wallForm / projectForm / floorImageForm", () => {
       pressEffect: "sparkle",
     } as never);
     expect(form.data.pressEffect).toBe(DEFAULT_PRESS_EFFECT);
+  });
+
+  it("room tints offers off and automatic, and keeps off out of the YAML", () => {
+    const base = { type: "t", width: 1000, height: 600 } as FloorplanCardConfig;
+    const form = projectRoomTintsForm(base);
+    expect(form.fields.map((x) => x.name)).toEqual(["roomTints"]);
+    const options = (form.fields[0].selector.select as { options: { value: string }[] }).options;
+    expect(options.map((o) => o.value)).toEqual(["off", "auto"]);
+    expect(form.data.roomTints).toBe("off");
+    expect(projectRoomTintsForm({ ...base, roomTints: "auto" }).data.roomTints).toBe("auto");
+    expect(form.toPatch({ roomTints: "auto" })).toEqual({ roomTints: "auto" });
+    expect(form.toPatch({ roomTints: "off" })).toEqual({ roomTints: undefined });
   });
 
   it("skin reads back a skin we don't ship as the default, matching what it renders as", () => {
@@ -1419,9 +2093,15 @@ describe("openingForm — actions (issue #74 follow-up)", () => {
     expect(defaultOf({ ...win, shutterEntity: "cover.s" } as Opening, "hold_action")).toBe("none");
   });
 
-  it("offers the icon switch only with two entities, and the glyph only while it is on", () => {
+  it("offers the icon switch whenever a shutter is bound, and the glyph only while it is on", () => {
     const both = { ...win, entity: "binary_sensor.win", shutterEntity: "cover.s" } as Opening;
-    expect(names({ ...win, shutterEntity: "cover.s" } as Opening)).not.toContain("showShutterIcon");
+    const alone = { ...win, shutterEntity: "cover.s" } as Opening;
+    expect(names({ ...win, entity: "binary_sensor.win" } as Opening)).not.toContain("showShutterIcon");
+    // A shutter with no window contact behind it (issue #293): the switch is
+    // offered, off, and the glyph waits for it.
+    expect(names(alone)).toContain("showShutterIcon");
+    expect(names(alone)).not.toContain("shutterIcon");
+    expect(names({ ...alone, showShutterIcon: true } as Opening)).toContain("shutterIcon");
     expect(names(both)).toContain("showShutterIcon");
     expect(names(both)).toContain("shutterIcon");
     // Nothing drawn, nothing to restyle.
@@ -1429,8 +2109,13 @@ describe("openingForm — actions (issue #74 follow-up)", () => {
     expect(names({ ...both, showShutterIcon: false } as Opening)).toContain("showShutterIcon");
   });
 
-  it("reads the switch back as on unless it was turned off", () => {
+  it("reads the switch back as its default unless it was turned the other way", () => {
     const both = { ...win, entity: "binary_sensor.win", shutterEntity: "cover.s" } as Opening;
+    const alone = { ...win, shutterEntity: "cover.s" } as Opening;
+    expect(openingForm(alone).data.showShutterIcon).toBe(false);
+    expect(openingForm({ ...alone, showShutterIcon: true } as Opening).data.showShutterIcon).toBe(
+      true
+    );
     expect(openingForm(both).data.showShutterIcon).toBe(true);
     expect(openingForm({ ...both, showShutterIcon: false } as Opening).data.showShutterIcon).toBe(
       false
@@ -1444,9 +2129,20 @@ describe("openingForm — actions (issue #74 follow-up)", () => {
   it("writes down only the off switch, and drops both with the shutter", () => {
     const both = { ...win, entity: "binary_sensor.win", shutterEntity: "cover.s" } as Opening;
     const { toPatch } = openingForm(both);
-    expect(toPatch({ showShutterIcon: false })).toEqual({ showShutterIcon: false });
+    // Off takes the glyph override with it, as Show icon takes `icon`.
+    expect(toPatch({ showShutterIcon: false })).toEqual({
+      showShutterIcon: false,
+      shutterIcon: undefined,
+    });
     expect(toPatch({ showShutterIcon: true })).toEqual({ showShutterIcon: undefined });
     expect(toPatch({ shutterIcon: "mdi:mine" })).toEqual({ shutterIcon: "mdi:mine" });
+    // A shutter alone defaults the other way, so only "on" is written (issue #293).
+    const alone = openingForm({ ...win, shutterEntity: "cover.s" } as Opening).toPatch;
+    expect(alone({ showShutterIcon: true })).toEqual({ showShutterIcon: true });
+    expect(alone({ showShutterIcon: false })).toEqual({
+      showShutterIcon: undefined,
+      shutterIcon: undefined,
+    });
     const cleared = openingForm({
       ...both,
       showShutterIcon: false,
@@ -1454,6 +2150,71 @@ describe("openingForm — actions (issue #74 follow-up)", () => {
     } as Opening).toPatch({ shutterEntity: undefined });
     expect(cleared.showShutterIcon).toBeUndefined();
     expect(cleared.shutterIcon).toBeUndefined();
+  });
+
+  it("judges the stored switch against the entity the patch leaves behind (#304 review)", () => {
+    const aloneOn = { ...win, shutterEntity: "cover.s", showShutterIcon: true } as Opening;
+    const bothOff = {
+      ...win,
+      entity: "binary_sensor.win",
+      shutterEntity: "cover.s",
+      showShutterIcon: false,
+    } as Opening;
+    // Binding the window contact makes "on" the default, so the stored true goes.
+    expect(openingForm(aloneOn).toPatch({ entity: "binary_sensor.win" })).toEqual({
+      entity: "binary_sensor.win",
+      showShutterIcon: undefined,
+    });
+    // Clearing it makes "off" the default, so the stored false goes.
+    expect(openingForm(bothOff).toPatch({ entity: undefined })).toMatchObject({
+      entity: undefined,
+      showShutterIcon: undefined,
+    });
+    // A stored answer that still differs from the new default is left alone.
+    expect(
+      openingForm({ ...aloneOn, showShutterIcon: false } as Opening).toPatch({
+        entity: "binary_sensor.win",
+      })
+    ).toEqual({ entity: "binary_sensor.win" });
+    // Both in one consolidated patch: the switch is judged by the new entity.
+    const alone = openingForm({ ...win, shutterEntity: "cover.s" } as Opening);
+    expect(alone.toPatch({ entity: "binary_sensor.win", showShutterIcon: true })).toEqual({
+      entity: "binary_sensor.win",
+      showShutterIcon: undefined,
+    });
+    expect(alone.toPatch({ entity: "binary_sensor.win", showShutterIcon: false })).toEqual({
+      entity: "binary_sensor.win",
+      showShutterIcon: false,
+      shutterIcon: undefined,
+    });
+  });
+
+  it("drops the shutter glyph override with a badge the patch hides (#304 review)", () => {
+    const both = {
+      ...win,
+      entity: "binary_sensor.win",
+      shutterEntity: "cover.s",
+      shutterIcon: "mdi:mine",
+    } as Opening;
+    // Switched off, and switched off in the same breath as a new glyph: off wins.
+    expect(openingForm(both).toPatch({ showShutterIcon: false }).shutterIcon).toBeUndefined();
+    expect(
+      openingForm(both).toPatch({ showShutterIcon: false, shutterIcon: "mdi:other" })
+    ).toMatchObject({ shutterIcon: undefined });
+    // The contact cleared from under a badge that was only on by default: it
+    // hides, so the glyph goes.
+    const cleared = openingForm(both).toPatch({ entity: undefined });
+    expect("shutterIcon" in cleared && cleared.shutterIcon === undefined).toBe(true);
+    // …but not from under one switched on explicitly, which stays shown.
+    expect(
+      openingForm({ ...both, showShutterIcon: true } as Opening).toPatch({ entity: undefined })
+    ).not.toHaveProperty("shutterIcon");
+    // Turning it on, or binding a contact that shows it, leaves the glyph alone.
+    expect(openingForm(both).toPatch({ showShutterIcon: true })).not.toHaveProperty("shutterIcon");
+    expect(
+      openingForm({ ...win, shutterEntity: "cover.s", showShutterIcon: true, shutterIcon: "mdi:mine" } as Opening)
+        .toPatch({ entity: "binary_sensor.win" })
+    ).not.toHaveProperty("shutterIcon");
   });
 
   it("offers the tap target only with two entities to choose between", () => {
@@ -1553,16 +2314,21 @@ describe("projectReliefForm", () => {
   const names = (c: FloorplanCardConfig) => projectReliefForm(c).fields.map((f) => f.name);
 
   it("asks only whether to let the light in, until it is let in", () => {
-    expect(names(cfg())).toEqual(["sunlight"]);
+    expect(names(cfg())).toEqual(["ambientDaylight", "sunlight"]);
   });
 
   it("reveals north and the sun once the light is let in", () => {
     expect(names(cfg({ sunlight: true }))).toEqual([
+      "ambientDaylight",
       "sunlight",
       "north",
       "sunShade",
       "sunReach",
       "sunFollows",
+      // A sun that sets leaves a night for the moon (issue #201)…
+      "moonlight",
+      // …and following it reads the sky, so its clouds can be asked for.
+      "cloudCoverEntity",
     ]);
     // The angle itself only appears once the light is pinned — while it
     // follows the sun, the angle is not ours to choose.
@@ -1620,6 +2386,9 @@ describe("projectReliefForm", () => {
       sunShade: undefined,
       sunlightColor: undefined,
       sunShadeColor: undefined,
+      moonlight: undefined,
+      // With ambient daylight off too, nothing is left to read the clouds.
+      cloudCoverEntity: undefined,
     });
   });
 
@@ -1692,6 +2461,22 @@ describe("areaForm — actions on rooms (issue #181)", () => {
     expect(names).toContain("double_tap_action");
   });
 
+  it("moves zoom without replacing actions or losing the zoom level (#487)", () => {
+    const a = area({ tap_action: { action: "none" }, hold_action: { action: "toggle" }, zoom: 3 });
+    const form = areaForm(a);
+    expect(form.data.zoomGesture).toBe("tap");
+    const saved = JSON.parse(JSON.stringify({ ...a, ...form.toPatch({ zoomGesture: "double_tap" }) }));
+    const reopened = areaForm(saved);
+    expect(reopened.data).toMatchObject({
+      tap_action: a.tap_action, hold_action: a.hold_action, zoom: 3, zoomGesture: "double_tap",
+    });
+    expect(reopened.fields.map(f => f.name)).toEqual(expect.arrayContaining(["zoomGesture", "fitZoom", "zoom"]));
+    expect(reopened.toPatch({ zoomGesture: "tap" })).toEqual({ zoomGesture: undefined });
+    for (const zoomGesture of ["hold", "none"] as const) {
+      expect(areaForm({ ...a, zoomGesture }).fields.map(f => f.name)).not.toContain("fitZoom");
+    }
+  });
+
   it("says what tap costs — the zoom — and how to keep it", () => {
     const tap = areaForm(area()).fields.find((x) => x.name === "tap_action")!;
     expect(tap.helper).toContain("zoom");
@@ -1721,8 +2506,25 @@ describe("areaForm — actions on rooms (issue #181)", () => {
 // each form can produce appears in exactly one of them.
 describe("every field lands in exactly one panel group", () => {
   const OPENING_GROUPS = [
-    ["type", "motion", "length", "sash", "hinge", "opens", "slide", "style", "angle"],
-    ["entity", "secondaryEntity", "invert"],
+    [
+      "type",
+      "motion",
+      "length",
+      "width",
+      "ceilingHeight",
+      "sill",
+      "openingHeight", "paneCount", "doorPanelCount",
+      ...Array.from({ length: 8 }, (_, i) => ["Height", "Material"].map(k => `doorPanel${i}${k}`)).flat(),
+      ...Array.from({ length: 8 }, (_, i) => ["Height", "Motion", "Entity", "Invert"].map(k => `pane${i}${k}`)).flat(),
+      "sash",
+      "sashSpan",
+      "hinge",
+      "opens",
+      "slide",
+      "style",
+      "angle",
+    ],
+    ["entity", "secondaryEntity", "tiltEntity", "tiltThreshold", "tiltFull", "invert"],
     ["glazed", "sunlight"],
     [
       "shutterEntity",
@@ -1736,14 +2538,19 @@ describe("every field lands in exactly one panel group", () => {
     ["showIcon", "icon"],
     ["tapTarget", "tap_action", "hold_action", "double_tap_action"],
   ];
-  const FURNITURE_GROUPS = [["type", "hand", "w", "h", "angle"], ["entity"], ["goToFloor"]];
+  const FURNITURE_GROUPS = [
+    ["type", "hand", "w", "h", "height3d", "elevationFrom", "angle"],
+    ["entity", "invert"],
+    ["goToFloor", "tap_action", "hold_action", "double_tap_action", "showIcon"],
+  ];
   const TRACKER_GROUPS = [["w", "h", "x", "y", "angle"], ["dotSize"]];
   const AREA_GROUPS = [
-    ["showName", "labelSize"],
+    ["zoneKind", "showName", "labelSize"],
     ["entity"],
     ["highlight", "opacity", "activeOpacity"],
-    ["tap_action", "hold_action", "double_tap_action"],
+    ["zoomGesture", "fitZoom", "zoom", "tap_action", "hold_action", "double_tap_action"],
   ];
+  const ROOF_GROUPS = [["type", "highSide", "ridge", "height", "overhang", "elevation"]];
 
   const check = (fields: { name: string }[], groups: string[][], what: string) => {
     const grouped = groups.flat();
@@ -1764,10 +2571,22 @@ describe("every field lands in exactly one panel group", () => {
       { type: "window", sash: "single", entity: "binary_sensor.a" },
       { motion: "slide", sliderStyle: "biparting", entity: "binary_sensor.a" },
       { motion: "roll", entity: "cover.g" },
+      { type: "window", motion: "fixed" },
+      { type: "window", sash: "single", sashSpan: 0.4 },
+      { type: "window", sill: 0 },
       { shutterEntity: "binary_sensor.s", shutterStyle: "swing" },
       { shutterEntity: "cover.s", shutterStyle: "roll", entity: "binary_sensor.a" },
       { entity: "binary_sensor.a", showIcon: true },
       { shutterEntity: "binary_sensor.s", showShutterIcon: true },
+      // The roof light, which is the only shape offering `width` and
+      // `ceilingHeight` — so without it here those two names sit in the group
+      // table unchecked, and could be dropped or misspelled with nothing
+      // failing while the controls quietly stopped rendering.
+      { type: "skylight", width: 60 },
+      { type: "skylight", width: 60, entity: "cover.velux" },
+      { type: "skylight", width: 60, shutterEntity: "cover.blind", entity: "cover.velux" },
+      { type: "passage" },
+      { type: "passage", entity: "binary_sensor.hall_motion", showIcon: true },
     ]) {
       check(openingForm({ ...base, ...extra } as Opening).fields, OPENING_GROUPS, JSON.stringify(extra));
     }
@@ -1776,18 +2595,51 @@ describe("every field lands in exactly one panel group", () => {
   it("covers every project field — offlineStyle is sliced away from its form", () => {
     // projectDisplayForm still owns rotation / overlayScale / compactHeader /
     // offlineStyle as one form with one toPatch, but the panel renders the
-    // first three under "Display" and the last under "Devices". Miss it in
-    // both slices and the control silently disappears.
-    const DISPLAY = ["rotation", "overlayScale", "compactHeader"];
+    // first three under View → Rotation and Size (issue #433) and the last
+    // under "Devices". Miss it in every slice and the control silently
+    // disappears.
+    const VIEW = [
+      "view",
+      "appearance",
+      "showViewControls",
+      "showExport",
+      "furniture3d",
+      "furnitureSeparateSection",
+      "furnitureSectionHeight",
+      "wallHeight",
+      "wallOpacity",
+    ];
+    const ROTATION = ["rotation", "rotationPortrait", "rotationLandscape"];
+    const SIZE = ["overlayScale", "overlayMinWidth", "compactHeader"];
+    const ROOMS = ["zoomedOverlayAuto", "zoomedOverlayScale", "roomFocusControls", "roomFocusInterval", "zoomControls"];
     const DEVICES = ["offlineStyle"];
-    const cfg = { type: "t", width: 1000, height: 600 } as FloorplanCardConfig;
-    check(projectDisplayForm(cfg).fields, [DISPLAY, DEVICES], "project display");
-    // Both slices resolve, and neither can emit the other's key.
-    expect(formSlice(projectDisplayForm(cfg), DISPLAY).fields.map((f) => f.name)).toEqual(DISPLAY);
-    expect(formSlice(projectDisplayForm(cfg), DEVICES).fields.map((f) => f.name)).toEqual(DEVICES);
+    // Canvas units, so the conditional overlayMinWidth field is produced too,
+    // and 3D with detailed furniture cut separately, so the wall fields and
+    // all three furniture fields are.
+    const cfg = {
+      type: "t",
+      width: 1000,
+      height: 600,
+      overlayScale: "plan",
+      view: "3d",
+      furniture3d: true,
+      furnitureSeparateSection: true,
+    } as FloorplanCardConfig;
+    check(projectDisplayForm(cfg).fields, [VIEW, ROTATION, SIZE, ROOMS, DEVICES], "project display");
+    // Every slice resolves, and none can emit another's key.
+    for (const slice of [VIEW, ROTATION, SIZE, ROOMS, DEVICES]) {
+      expect(formSlice(projectDisplayForm(cfg), slice).fields.map((f) => f.name)).toEqual(slice);
+    }
+    // The slices together are the old single list, in the same order.
+    expect(projectDisplayForm(cfg).fields.map((f) => f.name).filter((n) => n !== "offlineStyle")).toEqual([
+      ...VIEW,
+      ...ROTATION,
+      ...SIZE,
+      ...ROOMS,
+    ]);
   });
 
-  it("covers every furniture, tracker and area field", () => {
+  it("covers every furniture, tracker, area and roof field", () => {
     const f = { id: "f", type: "sofa", x: 0, y: 0, w: 40, h: 40 } as Furniture;
     check(furnitureForm(f).fields, FURNITURE_GROUPS, "furniture");
     check(
@@ -1795,11 +2647,21 @@ describe("every field lands in exactly one panel group", () => {
       FURNITURE_GROUPS,
       "furniture sectional"
     );
+    check(
+      furnitureForm({ ...f, tap_action: { action: "toggle" } } as Furniture).fields,
+      FURNITURE_GROUPS,
+      "furniture with an action"
+    );
     const tr = { id: "t", x: 0, y: 0, w: 10, h: 10 } as Tracker;
     check(trackerForm(tr).fields, TRACKER_GROUPS, "tracker");
     const a = { id: "a", points: [{ x: 0, y: 0 }] } as Area;
     check(areaForm(a).fields, AREA_GROUPS, "area");
     check(areaForm({ ...a, entity: "light.a", haArea: "kitchen" } as Area).fields, AREA_GROUPS, "area linked");
+    const r = { id: "r", type: "gable", points: [{ x: 0, y: 0 }] } as Roof;
+    check(roofForm(r).fields, ROOF_GROUPS, "roof gable");
+    check(roofForm({ ...r, type: "shed" } as Roof).fields, ROOF_GROUPS, "roof shed");
+    check(roofForm({ ...r, type: "flat" } as Roof).fields, ROOF_GROUPS, "roof flat");
+    check(roofForm({ ...r, type: "hip" } as Roof).fields, ROOF_GROUPS, "roof hip");
   });
 });
 
@@ -1824,5 +2686,646 @@ describe("formSlice", () => {
     // renders nothing rather than throwing.
     expect(formSlice(spec, ["shutterStyle", "type"]).fields.map((f) => f.name)).toEqual(["type"]);
     expect(formSlice(spec, []).fields).toEqual([]);
+  });
+});
+
+describe("itemLabelForm — labelBreak", () => {
+  const item = { id: "i", entity: "light.a", kind: "light", x: 0, y: 0, showName: true } as FloorItem;
+
+  it("offers the checkbox, off by default, and drops false from the config", () => {
+    const form = itemLabelForm(item)!;
+    expect(form.fields.map((f) => f.name)).toContain("labelBreak");
+    expect(form.data.labelBreak).toBe(false);
+    expect(form.toPatch({ labelBreak: true })).toEqual({ labelBreak: true });
+    expect(form.toPatch({ labelBreak: false })).toEqual({ labelBreak: undefined });
+    expect(itemLabelForm({ ...item, labelBreak: true } as FloorItem)!.data.labelBreak).toBe(true);
+  });
+});
+
+describe("itemLabelForm — disableLabelColor and custom color state machine", () => {
+  const item = { id: "i", entity: "light.a", kind: "light", x: 0, y: 0, showName: true } as FloorItem;
+
+  it("offers disableLabelColor field when labelled", () => {
+    const fields = itemLabelForm(item)?.fields.map((f) => f.name) ?? [];
+    expect(fields).toContain("disableLabelColor");
+  });
+
+  it("clears custom color fields when disableLabelColor is toggled off", () => {
+    const form = itemLabelForm({
+      ...item,
+      disableLabelColor: true,
+      useCustomLabelColor: true,
+      labelCustomColor: "#ff0000",
+    } as FloorItem);
+
+    // Toggling disableLabelColor OFF must clear both useCustomLabelColor and labelCustomColor
+    const patch = form!.toPatch({ disableLabelColor: false });
+    expect(patch).toEqual({
+      disableLabelColor: undefined,
+      useCustomLabelColor: undefined,
+      labelCustomColor: undefined,
+    });
+  });
+
+  it("clears only labelCustomColor when useCustomLabelColor is toggled off", () => {
+    const form = itemLabelForm({
+      ...item,
+      disableLabelColor: true,
+      useCustomLabelColor: true,
+      labelCustomColor: "#ff0000",
+    } as FloorItem);
+
+    // Toggling useCustomLabelColor OFF must clear only labelCustomColor, keeping disableLabelColor
+    const patch = form!.toPatch({ useCustomLabelColor: false });
+    expect(patch).toEqual({
+      useCustomLabelColor: undefined,
+      labelCustomColor: undefined,
+    });
+  });
+
+  it("round-trips custom color when both toggles are enabled", () => {
+    const form = itemLabelForm(item);
+
+    expect(
+      form!.toPatch({
+        disableLabelColor: true,
+        useCustomLabelColor: true,
+        labelCustomColor: "#00ff00",
+      })
+    ).toEqual({
+      disableLabelColor: true,
+      useCustomLabelColor: true,
+      labelCustomColor: "#00ff00",
+    });
+  });
+});
+
+describe("itemGroup7aForm - showOnlyWhenZoomed", () => {
+  it("includes showOnlyWhenZoomed field and handles patching correctly", () => {
+    // Provide a fully compliant FloorItem mock
+    const item: FloorItem = { 
+      id: "test-item", 
+      x: 10, 
+      y: 10, 
+      entity: "sensor.test", 
+      kind: "sensor" 
+    };
+    const spec = itemGroup7aForm(item);
+
+    // 1. Verify the field exists in the form schema
+    const field = spec.fields.find((f) => f.name === "showOnlyWhenZoomed");
+    expect(field).toBeDefined();
+    expect(field?.selector).toEqual({ boolean: {} });
+
+    // 2. Verify data initialization defaults to false/undefined
+    expect(spec.data.showOnlyWhenZoomed).toBe(false);
+
+    // 3. Verify toPatch keeps true values
+    const patchTrue = spec.toPatch({ showOnlyWhenZoomed: true });
+    expect(patchTrue.showOnlyWhenZoomed).toBe(true);
+
+    // 4. Verify toPatch cleans up falsy/undefined values
+    const patchFalse = spec.toPatch({ showOnlyWhenZoomed: false });
+    expect(patchFalse.showOnlyWhenZoomed).toBeUndefined();
+  });
+
+  it("leaves the flag alone when the user is editing something else", () => {
+    // `_renderForm` diffs the form's data against the event and hands `toPatch`
+    // only the keys that changed, and `_updateItem` merges the result with a
+    // spread — so a key merely *present* and undefined overwrites the config.
+    // Group 7a holds two dozen other fields; pruning unconditionally meant
+    // switching on "Hide by condition" quietly switched this off.
+    //
+    // Asserted on key presence, not on the value: `toBeUndefined()` passes
+    // either way, which is exactly how this got through the first time.
+    const on = { id: "i", x: 0, y: 0, entity: "sensor.a", kind: "sensor",
+                 showOnlyWhenZoomed: true } as FloorItem;
+    const patch = itemGroup7aForm(on).toPatch({ enableHideByEntity: true });
+    expect("showOnlyWhenZoomed" in patch).toBe(false);
+    expect({ ...on, ...patch }.showOnlyWhenZoomed).toBe(true);
+  });
+
+  it("still prunes it when the user is the one turning it off", () => {
+    const on = { id: "i", x: 0, y: 0, entity: "sensor.a", kind: "sensor",
+                 showOnlyWhenZoomed: true } as FloorItem;
+    const patch = itemGroup7aForm(on).toPatch({ showOnlyWhenZoomed: false });
+    expect("showOnlyWhenZoomed" in patch).toBe(true);
+    expect({ ...on, ...patch }.showOnlyWhenZoomed).toBeUndefined();
+  });
+});
+
+describe("openingForm — skylights", () => {
+  const skylight = (extra: Partial<Opening> = {}) =>
+    ({ ...door, type: "skylight", length: 100, width: 60, ...extra }) as Opening;
+  const names = (o: Opening) => openingForm(o).fields.map((x) => x.name);
+
+  it("asks the questions a roof window has, and none it hasn't", () => {
+    const n = names(skylight());
+    // Two sides and a height, because it is a rectangle you look down into.
+    expect(n).toContain("width");
+    expect(n).toContain("ceilingHeight");
+    // Everything below describes a sash travelling across a floor, which is
+    // not something a hole in a ceiling does — left in, each would have been
+    // a control that changed nothing on screen.
+    for (const gone of ["motion", "sash", "sashSpan", "hinge", "slide", "style"])
+      expect(n).not.toContain(gone);
+    // …and no wall opening grows a second side by accident.
+    expect(names(door)).not.toContain("width");
+    expect(names({ ...door, type: "window" } as Opening)).not.toContain("ceilingHeight");
+  });
+
+  it("offers glazing, which is how you say 'this one is a hatch'", () => {
+    // A window never asks — it is glass by definition. The other two ask for
+    // opposite reasons: a door is opaque and this says it is not, a skylight
+    // is glass and this says it is not.
+    expect(names(skylight())).toContain("glazed");
+    expect(names({ ...door, type: "window" } as Opening)).not.toContain("glazed");
+  });
+
+  it("keeps only the answer that differs from the type's own default", () => {
+    const sky = skylight();
+    // Glass is a skylight's default, so saying so writes nothing…
+    expect(openingForm(sky).toPatch({ glazed: true }).glazed).toBeUndefined();
+    // …and the hatch is what is worth writing down.
+    expect(openingForm(sky).toPatch({ glazed: false }).glazed).toBe(false);
+    // The door is the mirror image, and unchanged by the skylight arriving.
+    expect(openingForm(door).toPatch({ glazed: true }).glazed).toBe(true);
+    expect(openingForm(door).toPatch({ glazed: false }).glazed).toBeUndefined();
+  });
+
+  it("shows the width the plan actually drew, not the one it stored", () => {
+    // A skylight placed without a stated width still has one, and a Width box
+    // that opened empty on a rectangle plainly drawn on the canvas would be a
+    // box claiming the drawing has no width.
+    const bare = skylight({ width: undefined });
+    expect(openingForm(bare).data.width).toBeGreaterThan(0);
+    expect(openingForm(skylight()).data.width).toBe(60);
+    expect(openingForm(skylight()).data.ceilingHeight).toBe(1);
+  });
+
+  it("drops an ordinary ceiling but keeps an unusual one", () => {
+    const sky = skylight();
+    expect(openingForm(sky).toPatch({ ceilingHeight: 1 }).ceilingHeight).toBeUndefined();
+    expect(openingForm(sky).toPatch({ ceilingHeight: 2.4 }).ceilingHeight).toBe(2.4);
+  });
+
+  it("names the blind, and offers it no shape it could not have", () => {
+    const bound = skylight({ shutterEntity: "cover.blind" });
+    const n = names(bound);
+    // A sheet drawn down over the glass is the only way a roof blind travels:
+    // no hinged variant, no side of a wall to hang it on, no second panel.
+    for (const gone of ["shutterStyle", "shutterSide", "shutterSecondaryEntity"])
+      expect(n).not.toContain(gone);
+    // Inverting it is not in that group — a contact on a roof blind reads
+    // backwards exactly as often as one on a shutter.
+    expect(n).toContain("shutterInvert");
+    expect(openingForm(bound).fields.find((f) => f.name === "shutterEntity")!.label).toBe("Blind");
+  });
+
+  it("tells the truth about what binding an entity does", () => {
+    // A wall opening's type and motion follow the bound entity's device class.
+    // A skylight's deliberately does not — that inference is what would turn a
+    // velux back into a window — so promising it here told a roof-light author
+    // the opposite of what the card does.
+    const helper = (o: Opening) =>
+      openingForm(o).fields.find((f) => f.name === "entity")!.helper ?? "";
+    expect(helper(door)).toContain("device class");
+    expect(helper(skylight())).not.toContain("Type and motion follow");
+    expect(helper(skylight())).toContain("keeps its type");
+  });
+
+  it("sweeps the fields the old type owned when the type changes", () => {
+    // Both directions, because both leave a field describing something the
+    // opening no longer is — and one that the editor does not even render, so
+    // it survives invisibly in the YAML.
+    const fromSlider = openingForm({
+      ...door,
+      motion: "slide",
+      sliderStyle: "bypass",
+      secondaryEntity: "binary_sensor.b",
+    } as Opening).toPatch({ type: "skylight" });
+    expect(fromSlider.type).toBe("skylight");
+    expect(fromSlider.motion).toBeUndefined();
+    expect(fromSlider.sliderStyle).toBeUndefined();
+    expect(fromSlider.secondaryEntity).toBeUndefined();
+
+    const toWindow = openingForm(skylight({ ceilingHeight: 2 })).toPatch({ type: "window" });
+    expect(toWindow.type).toBe("window");
+    expect(toWindow.width).toBeUndefined();
+    expect(toWindow.ceilingHeight).toBeUndefined();
+
+    // …including the wall-opening fields a skylight was *ignoring* rather than
+    // lacking. The editor cannot put them on one, but a hand-written plan can,
+    // and a skylight carrying `motion: slide` is harmless right up until the
+    // moment it becomes a window and the slider wakes up.
+    const handWritten = openingForm(
+      skylight({
+        motion: "slide",
+        sliderStyle: "bypass",
+        sash: "double",
+        sashSpan: 0.4,
+        secondaryEntity: "binary_sensor.b",
+        shutterStyle: "swing",
+        shutterFlipV: true,
+        shutterSecondaryEntity: "binary_sensor.c",
+      })
+    ).toPatch({ type: "door" });
+    for (const k of [
+      "motion",
+      "sliderStyle",
+      "sash",
+      "sashSpan",
+      "secondaryEntity",
+      "shutterStyle",
+      "shutterFlipV",
+      "shutterSecondaryEntity",
+    ])
+      expect(handWritten[k]).toBeUndefined();
+  });
+});
+
+describe("openingForm — passages (issue #309)", () => {
+  const passage = (extra: Partial<Opening> = {}) =>
+    ({ ...door, type: "passage", ...extra }) as Opening;
+  const names = (o: Opening) => openingForm(o).fields.map((x) => x.name);
+
+  it("is offered as a type, next to the door it stands in for", () => {
+    const f = openingForm(door).fields.find((x) => x.name === "type")!;
+    const values = (f.selector as { select: { options: { value: string }[] } }).select.options.map(
+      (x) => x.value
+    );
+    expect(values.slice(0, 2)).toEqual(["door", "passage"]);
+  });
+
+  it("asks nothing about a leaf it does not have", () => {
+    const n = names(passage({ entity: "binary_sensor.hall_motion" }));
+    for (const gone of ["motion", "sash", "sashSpan", "hinge", "opens", "slide", "style", "glazed", "invert", "secondaryEntity"])
+      expect(n).not.toContain(gone);
+    // What any opening has without a leaf stays.
+    for (const kept of ["type", "length", "angle", "sunlight", "entity", "showIcon", "shutterEntity"])
+      expect(n).toContain(kept);
+    // Not even when a hand-written plan says it slides.
+    expect(names(passage({ motion: "slide" }))).not.toContain("style");
+  });
+
+  it("does not promise that binding an entity changes its type", () => {
+    const helper = openingForm(passage()).fields.find((f) => f.name === "entity")!.helper ?? "";
+    expect(helper).not.toContain("device class");
+    expect(helper).toContain("always open");
+  });
+
+  it("takes the leaf with it when a door becomes a passage", () => {
+    const out = openingForm({
+      ...door,
+      motion: "slide",
+      sliderStyle: "biparting",
+      sash: "double",
+      sashSpan: 0.5,
+      secondaryEntity: "binary_sensor.b",
+      glazed: true,
+      invert: true,
+    } as Opening).toPatch({ type: "passage" });
+    expect(out.type).toBe("passage");
+    for (const k of ["motion", "sliderStyle", "sash", "sashSpan", "secondaryEntity", "glazed", "invert"]) {
+      expect(k in out).toBe(true);
+      expect(out[k]).toBeUndefined();
+    }
+  });
+
+  it("keeps what hangs over the gap rather than in it", () => {
+    const out = openingForm({
+      ...door,
+      entity: "binary_sensor.a",
+      shutterEntity: "cover.grille",
+      shutterStyle: "roll",
+      flipH: true,
+    } as Opening).toPatch({ type: "passage" });
+    for (const k of ["entity", "shutterEntity", "shutterStyle", "flipH"]) expect(k in out).toBe(false);
+  });
+
+  it("wakes no leaf a hand-written passage was ignoring when it becomes a door", () => {
+    const out = openingForm(
+      passage({ motion: "slide", sliderStyle: "biparting", sash: "double", invert: true, glazed: true })
+    ).toPatch({ type: "door" });
+    expect(out.type).toBe("door");
+    for (const k of ["motion", "sliderStyle", "sash", "invert", "glazed"]) {
+      expect(k in out).toBe(true);
+      expect(out[k]).toBeUndefined();
+    }
+  });
+
+  it("comes back from a round trip as a plain door, shutter and mirror kept", () => {
+    const start = {
+      ...door,
+      motion: "slide",
+      sliderStyle: "biparting",
+      invert: true,
+      flipH: true,
+      shutterEntity: "cover.grille",
+    } as Opening;
+    const asPassage = { ...start, ...openingForm(start).toPatch({ type: "passage" }) } as Opening;
+    const back = { ...asPassage, ...openingForm(asPassage).toPatch({ type: "door" }) } as Opening;
+    expect(back.type).toBe("door");
+    for (const k of ["motion", "sliderStyle", "invert"] as const) expect(back[k]).toBeUndefined();
+    expect(back.flipH).toBe(true);
+    expect(back.shutterEntity).toBe("cover.grille");
+  });
+
+  it("sheds a skylight's second side on the way, too", () => {
+    const out = openingForm({ ...door, type: "skylight", width: 60, ceilingHeight: 2 } as Opening).toPatch({
+      type: "passage",
+    });
+    expect(out.width).toBeUndefined();
+    expect(out.ceilingHeight).toBeUndefined();
+  });
+
+  it("names itself where a tap has to choose", () => {
+    const f = openingForm(passage({ entity: "binary_sensor.a", shutterEntity: "cover.grille" })).fields.find(
+      (x) => x.name === "tapTarget"
+    )!;
+    const labels = (f.selector as { select: { options: { label: string }[] } }).select.options.map((x) => x.label);
+    expect(labels).toContain("The passage");
+  });
+});
+
+describe("3D display controls", () => {
+  const base = { type: "t", width: 1000, height: 600 } as FloorplanCardConfig;
+  it("reads the prototype alias and lets an explicit 2D selection override it", () => {
+    const form = projectDisplayForm({ ...base, projection: "iso" });
+    expect(form.data.view).toBe("3d");
+    const patch = form.toPatch({ view: "2d" });
+    expect(patch).toEqual({ view: "2d", projection: undefined });
+    expect(projectDisplayForm({ ...base, projection: "iso", ...patch }).data.view).toBe("2d");
+  });
+  it("exposes wall controls only in 3D and preserves a deliberately invisible wall", () => {
+    const form = projectDisplayForm({ ...base, view: "3d", wallHeight: 0, wallOpacity: 0 });
+    expect(form.fields.map((f) => f.name)).toEqual(expect.arrayContaining(["wallHeight", "wallOpacity"]));
+    expect(form.data).toMatchObject({ wallHeight: 0, wallOpacity: 0 });
+    expect(form.toPatch({ wallHeight: 0, wallOpacity: 0 })).toEqual({ wallHeight: 0, wallOpacity: 0 });
+    expect(projectDisplayForm(base).fields.map((f) => f.name)).not.toContain("wallHeight");
+  });
+});
+
+
+describe("room focus in the display form", () => {
+  const base = { type: "t", width: 1000, height: 600 } as FloorplanCardConfig;
+
+  it("reads the plain `true` as arrows with no cycling", () => {
+    const form = projectDisplayForm({ ...base, roomFocus: true });
+    expect(form.data.roomFocusControls).toBe(true);
+    expect(form.data.roomFocusInterval).toBe(0);
+  });
+
+  it("writes the plain case plainly, and clears the key when both are off", () => {
+    const form = projectDisplayForm(base);
+    expect(form.data.roomFocusControls).toBe(false);
+    expect(form.toPatch({ roomFocusControls: true })).toEqual({ roomFocus: true });
+    expect(
+      projectDisplayForm({ ...base, roomFocus: true }).toPatch({ roomFocusControls: false })
+    ).toEqual({ roomFocus: undefined });
+  });
+
+  it("keeps the half that did not change, since either control can arrive alone", () => {
+    // Turning the arrows off must not take the cycling with them…
+    const cycling = projectDisplayForm({ ...base, roomFocus: { controls: true, interval: 10 } });
+    expect(cycling.toPatch({ roomFocusControls: false })).toEqual({
+      roomFocus: { controls: false, interval: 10 },
+    });
+    // …nor the other way round.
+    expect(cycling.toPatch({ roomFocusInterval: 0 })).toEqual({ roomFocus: true });
+    const arrows = projectDisplayForm({ ...base, roomFocus: true });
+    expect(arrows.toPatch({ roomFocusInterval: 25 })).toEqual({
+      roomFocus: { controls: true, interval: 25 },
+    });
+  });
+
+  it("carries a YAML-authored tour through an edit the panel cannot see", () => {
+    const form = projectDisplayForm({
+      ...base,
+      roomFocus: { interval: 5, rooms: ["kitchen", "hall"] },
+    });
+    expect(form.toPatch({ roomFocusInterval: 8 })).toEqual({
+      roomFocus: { controls: true, interval: 8, rooms: ["kitchen", "hall"] },
+    });
+    // With everything switched off the key goes entirely, tour included —
+    // there is nothing left for it to describe.
+    expect(form.toPatch({ roomFocusControls: false, roomFocusInterval: 0 })).toEqual({
+      roomFocus: undefined,
+    });
+  });
+
+  it("ignores a dwell that is not a number", () => {
+    const form = projectDisplayForm({ ...base, roomFocus: true });
+    expect(form.toPatch({ roomFocusInterval: "soon" })).toEqual({ roomFocus: true });
+    expect(form.toPatch({ roomFocusInterval: -4 })).toEqual({ roomFocus: true });
+  });
+});
+
+describe("minimum overlay width in the display form", () => {
+  const base = { type: "t", width: 1000, height: 600 } as FloorplanCardConfig;
+  it("appears only with canvas-unit sizing", () => {
+    expect(projectDisplayForm(base).fields.map(f => f.name)).not.toContain("overlayMinWidth");
+    const form = projectDisplayForm({ ...base, overlayScale: "plan", overlayMinWidth: 800 });
+    expect(form.fields.map(f => f.name)).toContain("overlayMinWidth");
+    expect(form.data.overlayMinWidth).toBe(800);
+    expect(form.toPatch({ overlayMinWidth: 0 })).toEqual({ overlayMinWidth: undefined });
+    expect(form.toPatch({ overlayMinWidth: 800 })).toEqual({ overlayMinWidth: 800 });
+    expect(form.toPatch({ overlayMinWidth: 8000 })).toEqual({ overlayMinWidth: 4000 });
+  });
+  it("does not erase a saved minimum when switching modes", () => {
+    const form = projectDisplayForm({ ...base, overlayScale: "plan", overlayMinWidth: 800 });
+    expect(form.toPatch({ overlayScale: "fixed" })).toEqual({ overlayScale: "fixed" });
+    expect(projectDisplayForm({ ...base, overlayScale: "plan" }).data.overlayMinWidth).toBe(0);
+  });
+});
+
+
+describe("growing badges with the room", () => {
+  const base = { type: "t", width: 1000, height: 600 } as FloorplanCardConfig;
+
+  it("offers the multiplier only while it is the thing in charge", () => {
+    expect(projectDisplayForm(base).fields.map((f) => f.name)).toContain("zoomedOverlayScale");
+    // Under `auto` the number would be ignored, so the panel stops offering it.
+    const auto = projectDisplayForm({ ...base, zoomedOverlayScale: "auto" });
+    expect(auto.fields.map((f) => f.name)).not.toContain("zoomedOverlayScale");
+    expect(auto.data.zoomedOverlayAuto).toBe(true);
+  });
+
+  it("shows the default under the toggle rather than a multiplier that is not in force", () => {
+    const auto = projectDisplayForm({ ...base, zoomedOverlayScale: "auto" });
+    expect(auto.data.zoomedOverlayScale).toBe(DEFAULT_ZOOMED_OVERLAY_SCALE);
+    expect(projectDisplayForm({ ...base, zoomedOverlayScale: 2 }).data.zoomedOverlayScale).toBe(2);
+  });
+
+  it("writes the word, and drops the key entirely when turned back off", () => {
+    expect(projectDisplayForm(base).toPatch({ zoomedOverlayAuto: true })).toEqual({
+      zoomedOverlayScale: "auto",
+    });
+    // Off returns to the default, not to a multiplier set before `auto` was —
+    // the slider that comes back would otherwise disagree with the config.
+    expect(
+      projectDisplayForm({ ...base, zoomedOverlayScale: "auto" }).toPatch({ zoomedOverlayAuto: false })
+    ).toEqual({ zoomedOverlayScale: undefined });
+  });
+});
+
+describe("roofForm", () => {
+  const base: Roof = {
+    id: "r1",
+    type: "gable",
+    points: [{ x: 0, y: 0 }, { x: 100, y: 0 }, { x: 100, y: 100 }, { x: 0, y: 100 }],
+    height: 40,
+  };
+
+  it("shows highSide only for shed roofs", () => {
+    expect(roofForm({ ...base, type: "shed" }).fields.map((f) => f.name)).toContain("highSide");
+    expect(roofForm({ ...base, type: "gable" }).fields.map((f) => f.name)).not.toContain("highSide");
+    expect(roofForm({ ...base, type: "hip" }).fields.map((f) => f.name)).not.toContain("highSide");
+    expect(roofForm({ ...base, type: "flat" }).fields.map((f) => f.name)).not.toContain("highSide");
+  });
+
+  it("shows ridge orientation only for gable and hip roofs", () => {
+    expect(roofForm({ ...base, type: "gable" }).fields.map((f) => f.name)).toContain("ridge");
+    expect(roofForm({ ...base, type: "hip" }).fields.map((f) => f.name)).toContain("ridge");
+    expect(roofForm({ ...base, type: "shed" }).fields.map((f) => f.name)).not.toContain("ridge");
+    expect(roofForm({ ...base, type: "flat" }).fields.map((f) => f.name)).not.toContain("ridge");
+  });
+
+  it("shows ridge height only for pitched roofs, omitting it for flat slabs", () => {
+    expect(roofForm({ ...base, type: "gable" }).fields.map((f) => f.name)).toContain("height");
+    expect(roofForm({ ...base, type: "hip" }).fields.map((f) => f.name)).toContain("height");
+    expect(roofForm({ ...base, type: "shed" }).fields.map((f) => f.name)).toContain("height");
+    expect(roofForm({ ...base, type: "flat" }).fields.map((f) => f.name)).not.toContain("height");
+  });
+
+  it("does not expose elevation in form fields (rests on wall top by default)", () => {
+    expect(roofForm(base).fields.map((f) => f.name)).not.toContain("elevation");
+  });
+
+  it("cleans up irrelevant fields on type switch via toPatch without overwriting configured height", () => {
+    const spec = roofForm({ ...base, type: "shed", highSide: "top", height: 45 });
+    // Switching from shed to flat drops highSide and ridge, but preserves height
+    const patch = spec.toPatch({ type: "flat" });
+    expect(patch.type).toBe("flat");
+    expect(patch.highSide).toBeUndefined();
+    expect(patch.height).toBeUndefined();
+  });
+
+  it("calculates defaultRoofHeight correctly for each roof style", () => {
+    expect(defaultRoofHeight("flat", 60)).toBe(8);
+    expect(defaultRoofHeight("gable", 60)).toBe(36);
+    expect(defaultRoofHeight("hip", 100)).toBe(60);
+    expect(defaultRoofHeight("shed", 50)).toBe(30);
+  });
+});
+
+
+describe("the icon fill controls (issue #421)", () => {
+  const sensor = { id: "h", kind: "sensor", entity: "sensor.h", x: 0, y: 0 } as FloorItem;
+  const names = (it: FloorItem, numeric?: boolean) => itemBadgeForm(it, undefined, undefined, numeric).fields.map((f) => f.name);
+
+  it("is offered on a numeric reading, with its range only once it is on", () => {
+    expect(names(sensor)).not.toContain("fill");
+    expect(names(sensor, true)).toContain("fill");
+    expect(names(sensor, true)).not.toContain("fillMin");
+    expect(names({ ...sensor, fill: true } as FloorItem)).toEqual(expect.arrayContaining(["fill", "fillMin", "fillMax"]));
+  });
+
+  it("is not offered on a value badge or a badge showing nothing", () => {
+    expect(names({ ...sensor, badgeContent: "value" } as FloorItem, true)).not.toContain("fill");
+    expect(names({ ...sensor, badgeContent: "none" } as FloorItem, true)).not.toContain("fill");
+  });
+
+  it("writes true for the percentage range and the range otherwise", () => {
+    expect(itemBadgeForm(sensor, undefined, undefined, true).toPatch({ fill: true }).fill).toBe(true);
+    const on = { ...sensor, fill: true } as FloorItem;
+    expect(itemBadgeForm(on).toPatch({ fillMax: 12 }).fill).toEqual({ min: 0, max: 12 });
+    expect(itemBadgeForm(on).toPatch({ fill: false }).fill).toBeUndefined();
+    const ranged = { ...sensor, fill: { min: 0, max: 12 } } as FloorItem;
+    expect(itemBadgeForm(ranged).data).toMatchObject({ fill: true, fillMin: 0, fillMax: 12 });
+    expect(itemBadgeForm(ranged).toPatch({ fillMax: 100 }).fill).toBe(true);
+  });
+});
+
+describe("3D furniture display controls", () => {
+  const base = { type: "custom:easy-floorplan-card", width: 400, height: 400 } as FloorplanCardConfig;
+  const names = (c: Partial<FloorplanCardConfig>) => projectDisplayForm({ ...base, ...c }).fields.map(f => f.name);
+  it("reveals the opt-in, separate cut and height progressively", () => {
+    expect(names({ view: "2d", furniture3d: true, furnitureSeparateSection: true })).not.toContain("furniture3d");
+    expect(names({ view: "3d" })).toContain("furniture3d");
+    expect(names({ view: "3d" })).not.toContain("furnitureSeparateSection");
+    expect(names({ view: "3d", furniture3d: true })).toContain("furnitureSeparateSection");
+    expect(names({ view: "3d", furniture3d: true })).not.toContain("furnitureSectionHeight");
+    expect(names({ view: "3d", furniture3d: true, furnitureSeparateSection: true })).toContain("furnitureSectionHeight");
+    expect(names({ projection: "iso" })).toContain("furniture3d");
+  });
+  it("starts disabled and retains the saved height when toggles change", () => {
+    const form = projectDisplayForm(base);
+    expect(form.data.furniture3d).toBe(false);
+    expect(form.data.furnitureSeparateSection).toBe(false);
+    expect(form.data.furnitureSectionHeight).toBe(180);
+    const configured = projectDisplayForm({ ...base, furniture3d: true, furnitureSeparateSection: true, furnitureSectionHeight: 150 });
+    expect(configured.toPatch({ furnitureSeparateSection: false })).toEqual({ furnitureSeparateSection: false });
+    expect(configured.toPatch({ furniture3d: false })).toEqual({ furniture3d: false });
+    expect(configured.toPatch({ furnitureSectionHeight: 220 })).toEqual({ furnitureSectionHeight: 220 });
+  });
+});
+
+it("edits and clears the optional furniture 3D height", () => {
+  const f = { id: "s", type: "cornerShelf", x: 0, y: 0, w: 60, h: 60, height3d: 100 };
+  const form = furnitureForm(f, undefined, undefined, [], true);
+  expect(form.fields.some(field => field.name === "height3d")).toBe(true);
+  expect(form.data.height3d).toBe(100);
+  expect(form.toPatch!({ height3d: 150 })).toMatchObject({ height3d: 150 });
+  expect(form.toPatch!({ height3d: "" })).toHaveProperty("height3d", undefined);
+  expect(form.toPatch!({ height3d: -1 })).toHaveProperty("height3d", undefined);
+});
+
+it("only offers 3D height for an enabled valid model without clearing saved heights", () => {
+  for (const [type, enabled, visible] of [["table", true, true], ["table", false, false], ["awning", true, false], ["unknown", true, false]] as const) {
+    const form = furnitureForm({ id: "x", type, x: 0, y: 0, w: 60, h: 60, height3d: 75 }, undefined, undefined, [], enabled);
+    expect(form.fields.some(f => f.name === "height3d")).toBe(visible);
+    expect(form.data.height3d).toBe(75);
+  }
+});
+
+it("edits a placed elevation while preserving its legacy top", () => {
+  const form = furnitureForm({ id: "tv", type: "tv", x: 0, y: 0, w: 90, h: 10, elevation: { from: 100, to: 0.8 } }, undefined, undefined, [], true);
+  expect(form.data.elevationFrom).toBe(100);
+  expect(form.toPatch!({ elevationFrom: 0 })).toEqual({ elevation: { from: 0, to: 0.8 } });
+  expect(form.toPatch!({ elevationFrom: "" })).toEqual({ elevation: { from: undefined, to: 0.8 } });
+});
+
+describe("zoom controls in the display form (issue #446)", () => {
+  const base = { type: "t", width: 1000, height: 600 } as FloorplanCardConfig;
+
+  it("is off unless the config says so, and off stays out of the YAML", () => {
+    expect(projectDisplayForm(base).data.zoomControls).toBe(false);
+    expect(projectDisplayForm({ ...base, zoomControls: true }).data.zoomControls).toBe(true);
+    expect(projectDisplayForm(base).toPatch({ zoomControls: true })).toEqual({ zoomControls: true });
+    expect(
+      projectDisplayForm({ ...base, zoomControls: true }).toPatch({ zoomControls: false })
+    ).toEqual({ zoomControls: undefined });
+  });
+});
+
+describe("itemRoomForm (fork)", () => {
+  const base = { id: "p", entity: "person.p", x: 1, y: 2 } as FloorItem;
+  it("writes follow and drops the legacy fields", () => {
+    const f = itemRoomForm({ ...base, roomEntity: "device_tracker.phone", roomAttribute: "area" } as FloorItem);
+    expect(f.data).toMatchObject({ followEntity: "device_tracker.phone", followAttribute: "area" });
+    expect(f.toPatch(normalizeFormPatch({ followSpacing: 30 }, f.fields))).toEqual({
+      follow: { entity: "device_tracker.phone", attribute: "area", spacing: 30 },
+      roomEntity: undefined,
+      roomAttribute: undefined,
+    });
+  });
+  it("keeps explicit positions, and clearing the entity removes follow", () => {
+    const it = { ...base, follow: { entity: "sensor.a", at: { Kitchen: { x: 1, y: 1 } } } } as FloorItem;
+    const f = itemRoomForm(it);
+    expect(f.toPatch(normalizeFormPatch({ followAttribute: "area" }, f.fields)).follow).toEqual({
+      entity: "sensor.a", at: { Kitchen: { x: 1, y: 1 } }, attribute: "area",
+    });
+    expect(f.toPatch(normalizeFormPatch({ followEntity: "" }, f.fields)).follow).toBeUndefined();
   });
 });

@@ -1,7 +1,8 @@
 import { describe, it, expect } from "vitest";
 import { html, nothing } from "lit";
-import type { Area, Floor, Furniture, FurnitureType, ItemKind, ItemReading } from "./types";
+import type { Area, Floor, FloorText, Furniture, ItemKind, ItemReading } from "./types";
 import { SKIN_ACCENT, SKIN_WALL, MAX_SKIN_WALL_WIDTH } from "./skins";
+import { MAX_AREA_ZOOM, DEFAULT_ZOOMED_OVERLAY_SCALE } from "./types";
 import {
   DEFAULT_GLOW_RADIUS,
   DEFAULT_GLOW_COLOR,
@@ -32,6 +33,7 @@ import {
   openingAdmitsSun,
   sunReachesOpening,
   openingSunFraction,
+  openingGlassIsClear,
   openingIsGlazed,
   sunBeamPolygon,
   sunLightDirection,
@@ -82,10 +84,13 @@ import {
   openingInMotion,
   openingIsActive,
   areaActionForGesture,
+  furnitureAccessibleName,
+  furnitureActionForGesture,
   areaHasActions,
   entityStateText,
   itemStateText,
   itemBadgeLabel,
+  textLabel,
   itemReadingText,
   itemReadings,
   badgeEntityIndex,
@@ -93,21 +98,29 @@ import {
   labelPositionOf,
   editorItemLabel,
   itemHiddenWhenInactive,
+  itemHiddenUntilZoomed,
   resolveStateColor,
   itemLabelSize,
   areaLabelSize,
   areaLabelFontSize,
   wallThickness,
   wallStrokeStyle,
+  wallsThatBlock,
+  isRailing,
+  RAILING_WEIGHT,
   normalizeOverlayScale,
+  normalizeOverlayMinWidth,
   overlayLength,
   hassRenderInputsChanged,
+  entityNameText,
+  collectNamedEntities,
   collectWatchedEntities,
   isEntityOn,
   entityIsActive,
   resolveItemIcon,
   matchStateRule,
   badgeContentOf,
+  badgePictureOf,
   pressEffectOf,
   offlineStyleOf,
   itemIsOffline,
@@ -120,14 +133,20 @@ import {
   itemIconSize,
   normalizePlanRotation,
   resolvePlanRotation,
+  overlayAngle,
+  textOverlayAngle,
+  subscribeOrientation,
   rotatedCanvasSize,
+  floorSwitcherAnchor,
+  rotatePlanAngle,
   rotatePlanPoint,
   planRotationTransform,
   polygonCentroid,
-  areaByRoomState,
+  areaLabelPoint,
   areaZoomTransform,
+  resolveAreaZoom,
+  zoomedOverlayScale,
   IDENTITY_ZOOM,
-  applyManualZoom,
   floorContentBounds,
   FIT_FLOOR_PAD,
   FIT_FLOOR_MAX_SCALE,
@@ -135,6 +154,7 @@ import {
   renderAreaBorder,
   WALL_THICKNESS,
   areaColor,
+  entitySupportsGlow,
   glowPaint,
   lightBadgePaint,
   editorGlowPaint,
@@ -142,6 +162,8 @@ import {
   wallsLightPassesThrough,
   openingClearFraction,
   openingClearSpan,
+  openingSashSpan,
+  MIN_SASH_SPAN,
   glowClearSpan,
   glowClearFraction,
   renderGlowMask,
@@ -150,9 +172,12 @@ import {
   renderRipple,
   checkHideCondition,
   itemBadgeHidden,
+  itemLabelColor,
 } from "./render";
-import type { FloorplanCardConfig, Opening, RenderHass } from "./types";
-import { symbolCatalog, symbolSize } from "./symbols";
+import { buildRenderHass } from "./replay-history/render-state-service";
+import type { FloorplanCardConfig, Opening, RenderHass, Wall } from "./types";
+import { deadSpaces } from "./dead-space";
+import { BUILTIN_SYMBOLS, symbolCatalog, symbolSize } from "./symbols";
 
 /**
  * Render a Lit template to the string it would emit, for asserting on markup.
@@ -578,6 +603,23 @@ describe("entityDefaultIcon for domains without a device class", () => {
     expect(entityDefaultIcon("media_player.tv", undefined, false)).toBe("mdi:television-off");
     expect(entityDefaultIcon("camera.doorbell", undefined, true)).toBe("mdi:cctv");
   });
+  it("draws a paused media_player with its own glyph, not the playing one (issue #206 follow-up)", () => {
+    // "paused" is active (entityIsActive says so too), so this is not the
+    // off icon — but it should not be the same icon "playing" gets either.
+    expect(entityDefaultIcon("media_player.tv", undefined, true, "paused")).toBe(
+      "mdi:television-pause",
+    );
+    // "idle" is on with nothing loaded at all — its own glyph too, not
+    // "playing" and not "paused".
+    expect(entityDefaultIcon("media_player.tv", undefined, true, "idle")).toBe("mdi:television");
+    // Every other active state keeps the plain play glyph.
+    expect(entityDefaultIcon("media_player.tv", undefined, true, "playing")).toBe(
+      "mdi:television-play",
+    );
+    expect(entityDefaultIcon("media_player.tv", undefined, true, "buffering")).toBe(
+      "mdi:television-play",
+    );
+  });
   it("shows a lock as open when it is unlocked", () => {
     expect(entityDefaultIcon("lock.front", undefined, true)).toBe("mdi:lock-open-variant");
     expect(entityDefaultIcon("lock.front", undefined, false)).toBe("mdi:lock");
@@ -587,6 +629,54 @@ describe("entityDefaultIcon for domains without a device class", () => {
   });
   it("does not shadow a binary_sensor's device-class icon", () => {
     expect(entityDefaultIcon("binary_sensor.d", "door", true)).toBe("mdi:door-open");
+  });
+});
+
+describe("entityDefaultIcon for climate and weather (issue #206)", () => {
+  it("reads the HVAC mode, not just on/off — a running unit says which mode", () => {
+    // Before: every mode fell through to the bare thermostat icon, since
+    // climate had no entry in DOMAIN_STATE_ICONS at all.
+    expect(entityDefaultIcon("climate.ac", undefined, true, "cool")).toBe("mdi:snowflake");
+    expect(entityDefaultIcon("climate.ac", undefined, true, "heat")).toBe("mdi:fire");
+    expect(entityDefaultIcon("climate.ac", undefined, true, "dry")).toBe("mdi:water-percent");
+    expect(entityDefaultIcon("climate.ac", undefined, true, "fan_only")).toBe("mdi:fan");
+    expect(entityDefaultIcon("climate.ac", undefined, true, "auto")).toBe("mdi:thermostat-auto");
+    expect(entityDefaultIcon("climate.ac", undefined, true, "heat_cool")).toBe(
+      "mdi:sun-snowflake-variant"
+    );
+    expect(entityDefaultIcon("climate.ac", undefined, false, "off")).toBe("mdi:power");
+  });
+
+  it("falls back to a plain on/off thermostat for a mode it doesn't recognise", () => {
+    expect(entityDefaultIcon("climate.ac", undefined, true, "some_custom_mode")).toBe(
+      "mdi:thermostat"
+    );
+    expect(entityDefaultIcon("climate.ac", undefined, false, "some_custom_mode")).toBe(
+      "mdi:power"
+    );
+    // No state passed at all — same fallback, not a crash.
+    expect(entityDefaultIcon("climate.ac", undefined, true)).toBe("mdi:thermostat");
+  });
+
+  it("reads the weather condition — before, a weather item drew a bare circle", () => {
+    expect(entityDefaultIcon("weather.home", undefined, true, "sunny")).toBe("mdi:weather-sunny");
+    expect(entityDefaultIcon("weather.home", undefined, true, "rainy")).toBe("mdi:weather-rainy");
+    expect(entityDefaultIcon("weather.home", undefined, true, "partlycloudy")).toBe(
+      "mdi:weather-partly-cloudy"
+    );
+    expect(entityDefaultIcon("weather.home", undefined, true, "clear-night")).toBe(
+      "mdi:weather-night"
+    );
+    expect(entityDefaultIcon("weather.home", undefined, true, "lightning-rainy")).toBe(
+      "mdi:weather-lightning-rainy"
+    );
+  });
+
+  it("falls back to a generic cloud for a weather condition it doesn't recognise", () => {
+    expect(entityDefaultIcon("weather.home", undefined, true, "a_new_condition")).toBe(
+      "mdi:weather-cloudy"
+    );
+    expect(entityDefaultIcon("weather.home", undefined, true)).toBe("mdi:weather-cloudy");
   });
 });
 
@@ -835,6 +925,17 @@ describe("the legacy secondaryEntity pair, through the pool", () => {
       ),
     ).toBe("17.9 °C · 49.3% · 17.9 °C");
   });
+
+  it("labelBreak puts each part on its own line", () => {
+    expect(
+      itemBadgeLabel(
+        livingArea(),
+        sensor({ secondaryEntity: HUMIDITY, readings: [{ entity: TEMP }], labelBreak: true }),
+      ),
+    ).toBe("17.9 °C\n49.3%\n17.9 °C");
+    // One part: nothing to break.
+    expect(itemBadgeLabel(livingArea(), sensor({ labelBreak: true }))).toBe("17.9 °C");
+  });
 });
 
 describe("itemBadgeLabel (issues #61, #59)", () => {
@@ -1016,10 +1117,13 @@ describe("itemHasLabel / labelPositionOf (issue #180)", () => {
     expect(labelPositionOf({ labelPosition: "below" })).toBe("below");
     expect(labelPositionOf({ labelPosition: "left" })).toBe("left");
     expect(labelPositionOf({ labelPosition: "right" })).toBe("right");
+    expect(labelPositionOf({ labelPosition: "above" })).toBe("above");
+    expect(labelPositionOf({ labelPosition: "auto" })).toBe("auto");
   });
 
   it("falls back to below on a junk value — it becomes a class name", () => {
-    expect(labelPositionOf({ labelPosition: "above" as never })).toBe("below");
+    expect(labelPositionOf({ labelPosition: "abvoe" as never })).toBe("below");
+    expect(labelPositionOf({ labelPosition: "Auto" as never })).toBe("below");
     expect(labelPositionOf({ labelPosition: "" as never })).toBe("below");
     expect(labelPositionOf({ labelPosition: 3 as never })).toBe("below");
   });
@@ -1116,11 +1220,62 @@ describe("overlay scaling", () => {
   // path: dropping the argument at one of the badge/item call sites would
   // otherwise still pass. renderRipple is exported, so it anchors the wiring.
   it("threads the mode through a real render path, not just the helper", () => {
-    expect(flattenMarkup(renderRipple(true, "#fff", 80, 3, "plan"))).toContain(
+    expect(flattenMarkup(renderRipple(true, "#fff", 80, 0, 360, 3, "plan"))).toContain(
       "width:calc(80 * var(--fp-u, 1px))"
     );
-    expect(flattenMarkup(renderRipple(true, "#fff", 80, 3, "fixed"))).toContain("width:80px");
+    expect(flattenMarkup(renderRipple(true, "#fff", 80, 0, 360, 3, "fixed"))).toContain("width:80px");
   });
+
+  it("passes --fp-ripple-width and --fp-ripple-direction through to rendering", () => {
+    expect(flattenMarkup(renderRipple(true, "#fff", 80, 0, 180, 3, "plan"))).toContain(
+      "--fp-ripple-width:180"
+    );
+    expect(flattenMarkup(renderRipple(true, "#fff", 80, 0, 180, 3, "plan"))).toContain(
+      "--fp-ripple-direction:0"
+    );
+
+    expect(flattenMarkup(renderRipple(true, "#fff", 80, 90, 180, 3, "plan"))).toContain(
+      "--fp-ripple-width:180"
+    );
+    expect(flattenMarkup(renderRipple(true, "#fff", 80, 90, 180, 3, "plan"))).toContain(
+      "--fp-ripple-direction:90"
+    );
+
+    expect(flattenMarkup(renderRipple(true, "#fff", 80, 400, 400, 3, "plan"))).toContain(
+      "--fp-ripple-width:360"
+    );
+    expect(flattenMarkup(renderRipple(true, "#fff", 80, 400, 400, 3, "plan"))).toContain(
+      "--fp-ripple-direction:40"
+    );
+  });
+
+  // Both values land in a `style` attribute, so they are exactly the kind of
+  // config the adversarial suite exists for (css-safe.adversarial.test.ts):
+  // "nothing accepted can break out of a style declaration".
+  it("cannot be used to inject a style declaration", () => {
+    const hostile = [
+      "0; background:url(https://evil.example/x.png)",
+      '0" onload="alert(1)',
+      "0/*",
+      "abc",
+    ];
+    for (const value of hostile) {
+      const asDirection = flattenMarkup(
+        renderRipple(true, "#fff", 80, value as unknown as number, 360, 3, "fixed")
+      );
+      expect(asDirection).toContain("--fp-ripple-direction:0");
+      expect(asDirection).not.toContain("background");
+      expect(asDirection).not.toContain("onload");
+
+      const asWidth = flattenMarkup(
+        renderRipple(true, "#fff", 80, 0, value as unknown as number, 3, "fixed")
+      );
+      expect(asWidth).toContain("--fp-ripple-width:360");
+      expect(asWidth).not.toContain("background");
+      expect(asWidth).not.toContain("onload");
+    }
+  });
+
 
   it("clamps the area name size to the same range item labels use", () => {
     expect(areaLabelSize(undefined)).toBe(14);
@@ -1336,8 +1491,11 @@ describe("isEntityOn / resolveItemIcon", () => {
       expect(resolveItemIcon(climate, { state: "heat", attributes: { hvac_action: "heating" } })).toBe(
         "mdi:fire"
       );
+      // No rule matches (hvac_action is "idle", not "heating"): falls to the
+      // entity's own default icon, which since issue #206 is heat's own icon
+      // rather than the bare climate fallback.
       expect(resolveItemIcon(climate, { state: "heat", attributes: { hvac_action: "idle" } })).toBe(
-        defaultIcon("climate")
+        entityDefaultIcon("climate.hall", undefined, true, "heat")
       );
     });
 
@@ -1364,6 +1522,55 @@ describe("isEntityOn / resolveItemIcon", () => {
       expect(resolveItemIcon(battery, st("95"))).toBe("mdi:battery");
       expect(resolveItemIcon(battery, st("12"))).toBe("mdi:battery-alert");
     });
+  });
+});
+
+describe("collectNamedEntities — what names a button but draws nothing (issue #284)", () => {
+  const cfg = (furniture: unknown[]) =>
+    ({
+      type: "t",
+      width: 400,
+      height: 200,
+      floors: [
+        { id: "f1", name: "F1", walls: [], texts: [], openings: [], items: [], trackers: [],
+          areas: [], furniture },
+      ],
+    }) as unknown as Parameters<typeof collectNamedEntities>[0];
+
+  it("collects the entity an action names for itself", () => {
+    const c = cfg([
+      { id: "f", type: "table", x: 0, y: 0, w: 10, h: 10,
+        tap_action: { action: "more-info", entity: "light.shelf" } },
+    ]);
+    expect([...collectNamedEntities(c)]).toEqual(["light.shelf"]);
+    // …and it stays out of the drawing's set, which is what decides what a
+    // replay fetches history for. Nothing about that light is drawn.
+    expect(collectWatchedEntities(c).has("light.shelf")).toBe(false);
+  });
+
+  it("ignores actions that act on no entity, and ones that cannot run", () => {
+    expect([
+      ...collectNamedEntities(
+        cfg([
+          { id: "a", type: "table", x: 0, y: 0, w: 10, h: 10,
+            tap_action: { action: "navigate", navigation_path: "/x" } },
+          { id: "b", type: "table", x: 0, y: 0, w: 10, h: 10,
+            tap_action: { action: "more-info" } },
+          { id: "c", type: "table", x: 0, y: 0, w: 10, h: 10,
+            hold_action: { action: "none", entity: "light.no" } },
+        ]),
+      ),
+    ]).toEqual([]);
+  });
+
+  it("leaves a piece's own entity to the drawing's set", () => {
+    // Already watched because the drawing goes live off it (issue #82), so
+    // naming adds nothing.
+    const c = cfg([
+      { id: "f", type: "plant", x: 0, y: 0, w: 10, h: 10, entity: "sensor.soil",
+        tap_action: { action: "toggle" } },
+    ]);
+    expect(collectWatchedEntities(c).has("sensor.soil")).toBe(true);
   });
 });
 
@@ -1570,12 +1777,9 @@ describe("the sectional's L-shaped outline", () => {
 });
 
 describe("every furniture type renders and has a default size", () => {
-  const types: FurnitureType[] = [
-    "table", "roundTable", "desk", "chair", "sofa", "bed", "wardrobe", "rug",
-    "plant", "fridge", "stove", "sink", "toilet", "stairs", "tv",
-    "washer", "dryer", "dishwasher", "waterHeater", "airHandler", "bathtub",
-    "vanity", "sectional", "fishTank", "piano", "hotTub",
-  ];
+  // Derive coverage from the shipped catalogue so new symbols cannot be
+  // omitted from rendering/default-size checks by a stale manual list.
+  const types = Object.keys(BUILTIN_SYMBOLS);
 
   it("has a default size for each", () => {
     for (const t of types) {
@@ -1639,6 +1843,23 @@ describe("entityIsActive — domains that never say \"on\"", () => {
     expect(entityIsActive("camera.door", "idle")).toBe(false);
   });
 
+  it("a climate entity is active in any HVAC mode but off (issue #206)", () => {
+    // Its state *is* the mode — "cool", "heat", … — never the literal "on"
+    // the generic test looks for, so every one of these used to read as off.
+    for (const mode of ["auto", "cool", "dry", "fan_only", "heat", "heat_cool"]) {
+      expect(entityIsActive("climate.ac", mode), mode).toBe(true);
+    }
+    expect(entityIsActive("climate.ac", "off")).toBe(false);
+  });
+
+  it("a media player is active whenever it isn't off, not only while playing (issue #206)", () => {
+    // A paused or idle player is still switched on, just not mid-playback.
+    for (const s of ["on", "idle", "playing", "paused", "buffering"]) {
+      expect(entityIsActive("media_player.tv", s), s).toBe(true);
+    }
+    expect(entityIsActive("media_player.tv", "off")).toBe(false);
+  });
+
   it("falls back to the generic on/off test for every other domain", () => {
     expect(entityIsActive("light.a", "on")).toBe(true);
     expect(entityIsActive("binary_sensor.a", "off")).toBe(false);
@@ -1681,13 +1902,107 @@ describe("resolveIconAnimation (issue #48)", () => {
     expect(resolveIconAnimation({ entity: "switch.a" }, "on")).toBeUndefined();
   });
 
+  it("a climate entity in fan_only always spins, whatever iconAnimation says (issue #206 follow-up)", () => {
+    // Auto: no other climate mode gets a default animation, but fan_only
+    // does — its own fan is what's running.
+    expect(resolveIconAnimation({ entity: "climate.ac" }, "fan_only")).toBe("spin");
+    expect(resolveIconAnimation({ entity: "climate.ac" }, "cool")).toBeUndefined();
+    // Forced pulse: every other active mode pulses, but fan_only still spins
+    // — the fan_only spin overrides the config rather than the other way
+    // round.
+    expect(
+      resolveIconAnimation({ entity: "climate.ac", iconAnimation: "pulse" }, "fan_only"),
+    ).toBe("spin");
+    expect(
+      resolveIconAnimation({ entity: "climate.ac", iconAnimation: "pulse" }, "cool"),
+    ).toBe("pulse");
+    // Forced spin: no conflict, still spins.
+    expect(
+      resolveIconAnimation({ entity: "climate.ac", iconAnimation: "spin" }, "fan_only"),
+    ).toBe("spin");
+    // none is a decision to show no animation at all, and wins over even
+    // fan_only's own spin.
+    expect(
+      resolveIconAnimation({ entity: "climate.ac", iconAnimation: "none" }, "fan_only"),
+    ).toBeUndefined();
+    // Off never animates, fan_only override or not.
+    expect(resolveIconAnimation({ entity: "climate.ac" }, "off")).toBeUndefined();
+  });
+
+  it("a climate entity animates only while hvac_action says it is working (issue #235)", () => {
+    // The reported case: an AC set to "cool" that has reached its setpoint
+    // reports state "cool" with hvac_action "idle". The mode is a setting,
+    // not moving air, so a spin there is a claim the unit is not making.
+    expect(
+      resolveIconAnimation({ entity: "climate.ac", iconAnimation: "spin" }, "cool", {
+        hvac_action: "idle",
+      }),
+    ).toBeUndefined();
+    // Same unit a minute later, actually cooling: the spin is true again.
+    expect(
+      resolveIconAnimation({ entity: "climate.ac", iconAnimation: "spin" }, "cool", {
+        hvac_action: "cooling",
+      }),
+    ).toBe("spin");
+    // Every other working action counts the same way.
+    for (const action of ["heating", "drying", "fan", "preheating", "defrosting"]) {
+      expect(
+        resolveIconAnimation({ entity: "climate.ac", iconAnimation: "pulse" }, "heat", {
+          hvac_action: action,
+        }),
+      ).toBe("pulse");
+    }
+    // "off" as an action is the same story as idle: nothing is running.
+    expect(
+      resolveIconAnimation({ entity: "climate.ac", iconAnimation: "spin" }, "cool", {
+        hvac_action: "off",
+      }),
+    ).toBeUndefined();
+    // fan_only's own spin is gated too — a stopped fan is not spinning
+    // whatever the mode says — but still plays while the fan runs.
+    expect(
+      resolveIconAnimation({ entity: "climate.ac" }, "fan_only", { hvac_action: "idle" }),
+    ).toBeUndefined();
+    expect(
+      resolveIconAnimation({ entity: "climate.ac" }, "fan_only", { hvac_action: "fan" }),
+    ).toBe("spin");
+    // An integration that reports no hvac_action at all keeps animating:
+    // the attribute is optional, and going quiet on those would be a second
+    // regression to fix the first.
+    expect(
+      resolveIconAnimation({ entity: "climate.ac", iconAnimation: "spin" }, "cool", {
+        current_temperature: 20,
+      }),
+    ).toBe("spin");
+    expect(resolveIconAnimation({ entity: "climate.ac" }, "fan_only", {})).toBe("spin");
+    // The gate is climate-only: a fan entity has no hvac_action to consult,
+    // and an unrelated domain that happens to carry one is not a thermostat.
+    expect(
+      resolveIconAnimation({ entity: "fan.ceiling" }, "on", { hvac_action: "idle" }),
+    ).toBe("spin");
+  });
+
+  it("a forced spin plays for a climate entity running in any mode (issue #206)", () => {
+    // The reported bug exactly: an AC in "cool" with iconAnimation: "spin"
+    // read as off (entityIsActive didn't know "cool" from "off") and never
+    // animated at all.
+    expect(
+      resolveIconAnimation({ entity: "climate.ac", iconAnimation: "spin" }, "cool"),
+    ).toBe("spin");
+    expect(
+      resolveIconAnimation({ entity: "climate.ac", iconAnimation: "spin" }, "off"),
+    ).toBeUndefined();
+  });
+
   it("never animates an inactive entity — including forced spin/pulse", () => {
     expect(resolveIconAnimation({ entity: "fan.ceiling" }, "off")).toBeUndefined();
     expect(
       resolveIconAnimation({ entity: "light.a", iconAnimation: "spin" }, "off"),
     ).toBeUndefined();
+    // "paused" is active (issue #206) — a paused player is switched on, just
+    // not mid-playback — so "off" is what proves this rather than "paused".
     expect(
-      resolveIconAnimation({ entity: "media_player.tv", iconAnimation: "pulse" }, "paused"),
+      resolveIconAnimation({ entity: "media_player.tv", iconAnimation: "pulse" }, "off"),
     ).toBeUndefined();
   });
 
@@ -1811,48 +2126,28 @@ describe("plan rotation (issue #33)", () => {
     expect(rotatedCanvasSize(W, H, 270)).toEqual({ w: H, h: W });
   });
 
-  describe("resolvePlanRotation (Marco's fork)", () => {
-    it("passes an explicit numeric rotation straight through, ignoring the viewport", () => {
-      expect(resolvePlanRotation(90, W, H, true)).toBe(90);
-      expect(resolvePlanRotation(90, W, H, false)).toBe(90);
-      expect(resolvePlanRotation(180, W, H, true)).toBe(180);
-      expect(resolvePlanRotation(undefined, W, H, true)).toBe(0);
+  describe("rotation: \"auto\" (fork)", () => {
+    const auto = (width: number, height: number) =>
+      ({ rotation: "auto", width, height }) as FloorplanCardConfig;
+    it("turns a portrait plan landscape on a landscape screen", () => {
+      expect(resolvePlanRotation(auto(600, 1000), false)).toBe(90);
     });
-
-    it("with \"auto\", turns a portrait plan landscape on a landscape viewport", () => {
-      // Plan is taller than wide (portrait); viewport is landscape.
-      expect(resolvePlanRotation("auto", 600, 1000, true)).toBe(90);
+    it("turns a landscape plan portrait on a portrait screen", () => {
+      expect(resolvePlanRotation(auto(1000, 600), true)).toBe(90);
     });
-
-    it("with \"auto\", turns a landscape plan portrait on a portrait viewport", () => {
-      expect(resolvePlanRotation("auto", 1000, 600, false)).toBe(90);
+    it("leaves a plan alone when it already matches the screen", () => {
+      expect(resolvePlanRotation(auto(1000, 600), false)).toBe(0);
+      expect(resolvePlanRotation(auto(600, 1000), true)).toBe(0);
     });
-
-    it("with \"auto\", leaves a plan alone when its orientation already matches the viewport", () => {
-      expect(resolvePlanRotation("auto", 1000, 600, true)).toBe(0); // landscape plan, landscape viewport
-      expect(resolvePlanRotation("auto", 600, 1000, false)).toBe(0); // portrait plan, portrait viewport
+    it("treats a square plan as landscape", () => {
+      expect(resolvePlanRotation(auto(800, 800), false)).toBe(0);
+      expect(resolvePlanRotation(auto(800, 800), true)).toBe(90);
     });
-
-    it("with \"auto\", treats a square plan as landscape (>=), so it only turns on a portrait viewport", () => {
-      expect(resolvePlanRotation("auto", 800, 800, true)).toBe(0);
-      expect(resolvePlanRotation("auto", 800, 800, false)).toBe(90);
+    it("stays at 0 when the orientation is unknown", () => {
+      expect(resolvePlanRotation(auto(600, 1000), undefined)).toBe(0);
     });
-
-    it("a per-orientation pin overrides the match-shape heuristic for that orientation only", () => {
-      // Landscape viewport pinned to 270; a *landscape* pin has no say over a
-      // portrait viewport, which falls through to the heuristic instead (a
-      // landscape plan on a portrait viewport still turns, same as unpinned).
-      expect(resolvePlanRotation("auto", 1000, 600, true, 270)).toBe(270);
-      expect(resolvePlanRotation("auto", 1000, 600, false, 270)).toBe(90);
-    });
-
-    it("each orientation's pin only applies on its own orientation", () => {
-      expect(resolvePlanRotation("auto", 1000, 600, true, 180, 90)).toBe(180); // landscape -> landscape pin
-      expect(resolvePlanRotation("auto", 1000, 600, false, 180, 90)).toBe(90); // portrait -> portrait pin
-    });
-
-    it("an unset pin (null/undefined) falls back to the heuristic, not to 0", () => {
-      expect(resolvePlanRotation("auto", 600, 1000, true, undefined, 270)).toBe(90); // landscape: no pin, heuristic
+    it("still lets a per-orientation override win", () => {
+      expect(resolvePlanRotation({ ...auto(600, 1000), rotationLandscape: 180 }, false)).toBe(180);
     });
   });
 
@@ -1993,6 +2288,156 @@ describe("itemStateText with attributes (issue #70)", () => {
 
   it("missing attribute renders the em dash", () => {
     expect(itemStateText(climate(), { entity: "climate.home", attribute: "nope" })).toBe("—");
+  });
+
+  it("carries that formatter through the slice the card renders from (issue #260)", () => {
+    // The editor hands the real `hass` to these helpers; the card hands them a
+    // RenderHass built from it. Anything the build drops is not missing, it is
+    // replaced by the raw attribute — which is how a cover position read "50%"
+    // in the editor and "50" on the card.
+    const h = climate() as unknown as Record<string, unknown>;
+    h.formatEntityAttributeValue = (_s: unknown, a: string) => `fmt:${a}`;
+    const rendered = buildRenderHass(
+      h as never,
+      ["climate.home"],
+      { getStateAt: () => new Map() } as never,
+      false,
+      0,
+    );
+    expect(itemStateText(rendered, { entity: "climate.home", attribute: "current_temperature" }))
+      .toBe("fmt:current_temperature");
+  });
+
+  it("re-renders when HA rebuilds the attribute formatter", () => {
+    // A plan built only out of attribute readings never calls the state
+    // formatter, so its identity is not a signal that this plan's wording
+    // changed.
+    const base = climate() as unknown as Record<string, unknown>;
+    const prev = { ...base, formatEntityAttributeValue: () => "old" } as never;
+    const next = { ...base, formatEntityAttributeValue: () => "new" } as never;
+    expect(hassRenderInputsChanged(prev, next, ["climate.home"])).toBe(true);
+  });
+});
+
+describe("entityNameText (issue #417)", () => {
+  // The friendly name is what HA composed before 2026.11 and still carries on
+  // the state. `formatEntityName` stands in for the frontend's own, which
+  // composes a name out of the registries and can now say something else.
+  const named = () => {
+    const h = livingArea();
+    (h.states[TEMP]!.attributes as Record<string, unknown>).friendly_name = "Living Temp";
+    return h;
+  };
+  const withHaName = (
+    format: (s: { entity_id: string }) => string = () => "Thermostat Temperature",
+    // `null` for a `hass` that carries no version; a default would swallow `undefined`.
+    version: string | null = "2026.11.2",
+  ) => {
+    const h = named() as unknown as Record<string, unknown>;
+    h.formatEntityName = format;
+    if (version !== null) h.config = { version };
+    return h as never;
+  };
+  // What 2025.10 really does when handed the state object alone.
+  const throwsWithoutItsSecondArgument = () => {
+    throw new TypeError("undefined is not iterable");
+  };
+
+  it("uses HA's own name when the frontend provides the formatter", () => {
+    expect(entityNameText(withHaName(), TEMP)).toBe("Thermostat Temperature");
+  });
+
+  it("hands the formatter the state object, as HA's own cards do", () => {
+    expect(entityNameText(withHaName((s) => `name of ${s.entity_id}`), TEMP)).toBe(`name of ${TEMP}`);
+  });
+
+  it("falls back to the friendly name on a frontend without the formatter", () => {
+    expect(entityNameText(named(), TEMP)).toBe("Living Temp");
+  });
+
+  it("treats an empty answer from HA as no answer", () => {
+    expect(entityNameText(withHaName(() => ""), TEMP)).toBe("Living Temp");
+  });
+
+  it("leaves the formatter alone before 2026.4, where it exists but answers differently", () => {
+    // 2025.10 throws without a second argument; 2025.11 to 2026.3 compose a
+    // name HA's own cards did not show. Neither may be called, so the stand-in
+    // throws: reaching it at all fails the test.
+    for (const version of ["2025.10.4", "2025.11.0", "2026.3.4"]) {
+      expect(entityNameText(withHaName(throwsWithoutItsSecondArgument, version), TEMP)).toBe(
+        "Living Temp",
+      );
+    }
+  });
+
+  it("uses it from 2026.4 on, betas and dev builds included", () => {
+    for (const version of ["2026.4.0", "2026.4.0b2", "2026.10.3", "2026.12.0.dev20261120", "2027.1.0"]) {
+      expect(entityNameText(withHaName(undefined, version), TEMP)).toBe("Thermostat Temperature");
+    }
+  });
+
+  it("treats a version it cannot read as too old", () => {
+    expect(entityNameText(withHaName(throwsWithoutItsSecondArgument, null), TEMP)).toBe("Living Temp");
+    expect(entityNameText(withHaName(throwsWithoutItsSecondArgument, "unknown"), TEMP)).toBe("Living Temp");
+  });
+
+  it("answers undefined, never the id, when there is nothing to call it", () => {
+    // Each caller keeps its own last resort, so the helper must not pick one.
+    expect(entityNameText(undefined, TEMP)).toBeUndefined();
+    expect(entityNameText(named(), undefined)).toBeUndefined();
+    expect(entityNameText(named(), "sensor.absent")).toBeUndefined();
+    expect(entityNameText(livingArea(), TEMP)).toBeUndefined();
+  });
+
+  it("is only the fallback: a name set in the config still wins", () => {
+    expect(
+      itemBadgeLabel(withHaName(), { entity: TEMP, kind: "light", showName: true, name: "Lamp" }),
+    ).toBe("Lamp");
+    expect(itemBadgeLabel(withHaName(), { entity: TEMP, kind: "light", showName: true })).toBe(
+      "Thermostat Temperature",
+    );
+  });
+
+  it("names a furniture button the same way", () => {
+    expect(furnitureAccessibleName({ type: "roundTable", entity: TEMP }, withHaName())).toBe(
+      "Thermostat Temperature",
+    );
+  });
+
+  it("carries the formatter, and the version that allows it, through the slice the card renders from (issue #260)", () => {
+    // The version is set on the real `hass` only, so this fails if the build
+    // forwards the formatter but drops what says it can be used.
+    const rendered = buildRenderHass(
+      withHaName(),
+      [TEMP],
+      { getStateAt: () => new Map() } as never,
+      false,
+      0,
+    );
+    expect(entityNameText(rendered, TEMP)).toBe("Thermostat Temperature");
+  });
+
+  it("names a replayed state by what the entity is called now", () => {
+    // A replay swaps in the state recorded at that moment, friendly name and
+    // all. The name is the registry's, so it does not travel back in time.
+    const recorded = { entity_id: TEMP, state: "16", attributes: { friendly_name: "Old name" } };
+    const rendered = buildRenderHass(
+      withHaName((s) => `now ${s.entity_id}`),
+      [TEMP],
+      { getStateAt: () => new Map([[TEMP, recorded]]) } as never,
+      true,
+      100,
+    );
+    expect(entityNameText(rendered, TEMP)).toBe(`now ${TEMP}`);
+  });
+
+  it("re-renders when HA rebuilds the name formatter", () => {
+    // Renaming a device changes the registry, not necessarily any state the
+    // plan watches.
+    const base = named() as unknown as Record<string, unknown>;
+    const prev = { ...base, formatEntityName: () => "old" } as never;
+    const next = { ...base, formatEntityName: () => "new" } as never;
+    expect(hassRenderInputsChanged(prev, next, [TEMP])).toBe(true);
   });
 });
 
@@ -2205,6 +2650,62 @@ describe("badgeContentOf (#106)", () => {
   it("ignores a junk value rather than blanking the badge", () => {
     expect(badgeContentOf({ badgeContent: "bogus" as never })).toBe("icon");
     expect(badgeContentOf({ badgeContent: "bogus" as never, showIcon: false })).toBe("none");
+  });
+});
+
+describe("badgePictureOf (#420)", () => {
+  // Placeholder paths only: nothing here is anyone's real photo.
+  const PIC = "/api/image/serve/placeholder0/512x512";
+  const home = { state: "home", attributes: { entity_picture: PIC } };
+  const item = { entity: "person.someone", badgeContent: "picture" as const };
+
+  it("draws the entity's entity_picture when the badge is set to Picture", () => {
+    expect(badgePictureOf(item, home)).toBe(PIC);
+  });
+
+  it("resolves a bare path against the HA origin when hassUrl is available", () => {
+    const hassUrl = (p: string) => `https://ha.example${p}`;
+    expect(badgePictureOf(item, home, hassUrl)).toBe(`https://ha.example${PIC}`);
+    // An absolute URL, a protocol-relative one and a data URI are left alone.
+    for (const url of ["https://img.example/a.png", "//img.example/a.png", "data:image/png;base64,AAAA"]) {
+      expect(badgePictureOf(item, { state: "home", attributes: { entity_picture: url } }, hassUrl)).toBe(url);
+    }
+  });
+
+  it("falls back to the icon when the entity has no picture", () => {
+    expect(badgePictureOf(item, { state: "home", attributes: {} })).toBeUndefined();
+    expect(badgePictureOf(item, { state: "home", attributes: { entity_picture: "  " } })).toBeUndefined();
+    expect(badgePictureOf(item, { state: "home", attributes: { entity_picture: 42 } })).toBeUndefined();
+  });
+
+  it("falls back to the icon while the entity is offline or gone", () => {
+    for (const state of ["unavailable", "unknown"]) {
+      expect(badgePictureOf(item, { state, attributes: { entity_picture: PIC } })).toBeUndefined();
+    }
+    expect(badgePictureOf(item, undefined)).toBeUndefined();
+    // A custom picture does not override that: offline is offline.
+    expect(badgePictureOf({ ...item, picture: "/local/guest.png" }, { state: "unavailable" })).toBeUndefined();
+  });
+
+  it("a custom picture wins over entity_picture", () => {
+    expect(badgePictureOf({ ...item, picture: "/local/guest.png" }, home)).toBe("/local/guest.png");
+    // …and works on a device with no entity at all, which is never offline.
+    expect(badgePictureOf({ badgeContent: "picture", picture: "/local/guest.png" }, undefined)).toBe(
+      "/local/guest.png"
+    );
+    // A blank one is no picture, not an empty <img>.
+    expect(badgePictureOf({ ...item, picture: " " }, home)).toBe(PIC);
+  });
+
+  it("draws nothing for any other badge content, so existing plans are unchanged", () => {
+    expect(badgePictureOf({ entity: "person.someone" }, home)).toBeUndefined();
+    for (const badgeContent of ["icon", "value", "none"] as const) {
+      expect(badgePictureOf({ ...item, badgeContent, picture: "/local/guest.png" }, home)).toBeUndefined();
+    }
+  });
+
+  it("badgeContentOf accepts picture", () => {
+    expect(badgeContentOf({ badgeContent: "picture", showIcon: false })).toBe("picture");
   });
 });
 
@@ -2446,6 +2947,293 @@ describe("badgeValue (#106)", () => {
       ).toBe("44");
     });
   });
+
+  // Issue #359: the same brightness reading the label words as a percentage
+  // (HA's own attribute formatter) reached the badge as the raw 0-255 number.
+  describe("a light's brightness is a percentage, the way the label words it (#359)", () => {
+    const light = (brightness: number) =>
+      hass({ "light.office": { state: "on", attributes: { brightness } } });
+
+    // The exact config from the issue: a brightness reading in the pool,
+    // badgeEntity pointing at it, the label turned off.
+    const issueItem = {
+      entity: "light.office",
+      readings: [{ attribute: "brightness" }],
+      badgeEntity: 0,
+    };
+
+    it("shows the issue's config as a percentage, not 0-255", () => {
+      expect(badgeValue(light(128), issueItem)).toBe("50%");
+    });
+
+    it.each([
+      [255, "100%"],
+      [128, "50%"],
+      [26, "10%"],
+      [13, "5%"],
+      [1, "0%"],
+      [0, "0%"],
+    ])("brightness %s reads %s", (raw, expected) => {
+      expect(badgeValue(light(raw), issueItem)).toBe(expected);
+    });
+
+    it("rounds the same way HA does, not to a whole step", () => {
+      // HA's formula is Math.round((v / 255) * 100): 101/255 is 39.6, which
+      // rounds up to 40 where truncation would print 39.
+      expect(badgeValue(light(101), issueItem)).toBe("40%");
+    });
+
+    it("converts the configured attribute on the device's own entity too", () => {
+      expect(
+        badgeValue(light(128), { entity: "light.office", attribute: "brightness" }),
+      ).toBe("50%");
+    });
+
+    it("keeps converting through the fallback chain, with no badgeEntity chosen", () => {
+      // "on" is not a number, so the chain reaches the brightness reading on
+      // its own: the pre-#136 behaviour, still what an unconfigured badge does.
+      expect(
+        badgeValue(light(77), { entity: "light.office", readings: [{ attribute: "brightness" }] }),
+      ).toBe("30%");
+    });
+
+    it.each([{}, { brightness: null }])("shows the icon when an off light has no numeric brightness (%j)", (attributes) => {
+      // Off lights may omit brightness or report null; neither is a number.
+      const h = hass({ "light.office": { state: "off", attributes } });
+      expect(badgeValue(h, issueItem)).toBeUndefined();
+    });
+
+    it("shows the icon when the brightness attribute is not a number", () => {
+      const h = hass({
+        "light.office": { state: "on", attributes: { brightness: "unavailable" } },
+      });
+      expect(badgeValue(h, issueItem)).toBeUndefined();
+    });
+
+    it("does not convert a brightness reading off a non-light entity", () => {
+      // The percentage is a property of HA's light domain attribute, not of
+      // the number: a sensor that reports a 0-255 reading keeps its raw value.
+      const h = hass({
+        "light.office": { state: "on", attributes: { brightness: 128 } },
+        "sensor.raw": { state: "128", attributes: { unit_of_measurement: "lx" } },
+      });
+      expect(badgeValue(h, { entity: "light.office", readings: [{ entity: "sensor.raw" }] }))
+        .toBe("128lx");
+    });
+
+    it.each([
+      { entity: "sensor.raw", attribute: "brightness" },
+      { entity: "light.office", readings: [{ entity: "sensor.raw", attribute: "brightness" }], badgeEntity: 0 },
+    ])("keeps another domain's brightness attribute raw (%j)", (item) => {
+      const h = hass({
+        "light.office": { state: "on", attributes: { brightness: 255 } },
+        "sensor.raw": { state: "unavailable", attributes: { brightness: 128 } },
+      });
+      expect(badgeValue(h, item)).toBe("128");
+    });
+
+    it("uses the reading entity's light domain even when the device is a sensor", () => {
+      const h = hass({
+        "sensor.raw": { state: "unavailable", attributes: {} },
+        "light.office": { state: "on", attributes: { brightness: 128 } },
+      });
+      expect(badgeValue(h, {
+        entity: "sensor.raw",
+        readings: [{ entity: "light.office", attribute: "brightness" }],
+        badgeEntity: 0,
+      })).toBe("50%");
+    });
+
+    it("leaves a non-brightness badge reading alone", () => {
+      const h = hass({
+        "light.office": { state: "on", attributes: { brightness: 128, color_temp: 300 } },
+      });
+      expect(
+        badgeValue(h, { entity: "light.office", attribute: "color_temp" }),
+      ).toBe("300");
+    });
+
+    it("reports the percent as badgeReading's text, with its source", () => {
+      expect(badgeReading(light(128), issueItem)).toEqual({ text: "50%", source: 0 });
+    });
+  });
+});
+
+describe("badgeDecimals (#452)", () => {
+  type St = { state: string; attributes?: object };
+  const hass = (states: Record<string, St>, precision: Record<string, number> = {}) =>
+    ({
+      states: Object.fromEntries(
+        Object.entries(states).map(([id, s]) => [id, { entity_id: id, attributes: {}, ...s }]),
+      ),
+      entities: Object.fromEntries(
+        Object.entries(precision).map(([id, p]) => [id, { display_precision: p }]),
+      ),
+    }) as unknown as RenderHass;
+
+  // The issue's device: a thermostat badged with a 0.1-precision template sensor.
+  const room = hass(
+    {
+      "climate.hall": {
+        state: "heat",
+        attributes: { hvac_action: "heating", current_temperature: 18.4, temperature: 19.5 },
+      },
+      "sensor.hall_temp": { state: "18.43", attributes: { unit_of_measurement: "°C" } },
+      "sensor.plug_power": { state: "1240.5", attributes: { unit_of_measurement: "W" } },
+    },
+    { "sensor.hall_temp": 1, "sensor.plug_power": 0 },
+  );
+  const thermostat = {
+    entity: "climate.hall",
+    readings: [{ entity: "sensor.hall_temp" }, { attribute: "temperature" }],
+  };
+
+  it("leaves every reading exactly as before when unset", () => {
+    expect(badgeValue(room, { entity: "climate.hall" })).toBe("18°");
+    expect(badgeValue(room, { ...thermostat, badgeEntity: 0 })).toBe("18°");
+    expect(badgeValue(room, { entity: "sensor.hall_temp" })).toBe("18°");
+    expect(badgeValue(room, { entity: "sensor.plug_power" })).toBe("1.2kW");
+  });
+
+  it("forces that many decimals on the domain's default reading", () => {
+    expect(badgeValue(room, { entity: "climate.hall", badgeDecimals: 1 })).toBe("18.4°");
+  });
+
+  it("forces them on a configured attribute, unit kept", () => {
+    expect(
+      badgeValue(room, { entity: "climate.hall", attribute: "current_temperature", badgeDecimals: 2 }),
+    ).toBe("18.40°");
+  });
+
+  it("forces them on the entity's own state", () => {
+    expect(badgeValue(room, { entity: "sensor.hall_temp", badgeDecimals: 1 })).toBe("18.4°");
+  });
+
+  it("forces them on a reading chosen with badgeEntity — the issue's config", () => {
+    expect(badgeValue(room, { ...thermostat, badgeEntity: 0, badgeDecimals: 1 })).toBe("18.4°");
+    // An attribute reading in the pool, too.
+    expect(badgeValue(room, { ...thermostat, badgeEntity: 1, badgeDecimals: 1 })).toBe("19.5");
+  });
+
+  it("rounds to whole numbers at 0, including below 10 where the default keeps one", () => {
+    const h = hass({ "sensor.t": { state: "7.6", attributes: { unit_of_measurement: "°C" } } });
+    expect(badgeValue(h, { entity: "sensor.t" })).toBe("7.6°");
+    expect(badgeValue(h, { entity: "sensor.t", badgeDecimals: 0 })).toBe("8°");
+    expect(badgeValue(room, { entity: "climate.hall", badgeDecimals: 0 })).toBe("18°");
+  });
+
+  it("keeps trailing zeros, and never prints a negative zero", () => {
+    const h = hass({
+      "sensor.t": { state: "18", attributes: { unit_of_measurement: "°C" } },
+      "sensor.out": { state: "-0.04", attributes: { unit_of_measurement: "°C" } },
+    });
+    expect(badgeValue(h, { entity: "sensor.t", badgeDecimals: 1 })).toBe("18.0°");
+    expect(badgeValue(h, { entity: "sensor.out", badgeDecimals: 1 })).toBe("0.0°");
+  });
+
+  it("applies a forced count after W→kW, to the number shown", () => {
+    expect(badgeValue(room, { entity: "sensor.plug_power", badgeDecimals: 2 })).toBe("1.24kW");
+    expect(badgeValue(room, { entity: "sensor.plug_power", badgeDecimals: 0 })).toBe("1kW");
+  });
+
+  it("follows the registry precision on 'auto', for the state and for a chosen reading", () => {
+    expect(badgeValue(room, { entity: "sensor.hall_temp", badgeDecimals: "auto" })).toBe("18.4°");
+    expect(badgeValue(room, { ...thermostat, badgeEntity: 0, badgeDecimals: "auto" })).toBe("18.4°");
+    const two = hass(
+      { "sensor.t": { state: "18.4", attributes: { unit_of_measurement: "°C" } } },
+      { "sensor.t": 2 },
+    );
+    expect(badgeValue(two, { entity: "sensor.t", badgeDecimals: "auto" })).toBe("18.40°");
+  });
+
+  it("falls back to the default rounding on 'auto' with no registry precision", () => {
+    const bare = hass({ "sensor.t": { state: "18.43", attributes: { unit_of_measurement: "°C" } } });
+    expect(badgeValue(bare, { entity: "sensor.t", badgeDecimals: "auto" })).toBe("18°");
+    // No `entities` on hass at all — an older frontend, or a test double.
+    const none = { states: bare.states } as unknown as RenderHass;
+    expect(badgeValue(none, { entity: "sensor.t", badgeDecimals: "auto" })).toBe("18°");
+  });
+
+  it("keeps attribute readings on the default rounding under 'auto'", () => {
+    // The registry precision describes a state; a thermostat's own temperature
+    // is an attribute, and so is a configured one.
+    const h = hass(
+      { "climate.hall": { state: "heat", attributes: { current_temperature: 18.4 } } },
+      { "climate.hall": 1 },
+    );
+    expect(badgeValue(h, { entity: "climate.hall", badgeDecimals: "auto" })).toBe("18°");
+    expect(
+      badgeValue(h, { entity: "climate.hall", attribute: "current_temperature", badgeDecimals: "auto" }),
+    ).toBe("18°");
+    expect(badgeValue(room, { ...thermostat, badgeEntity: 1, badgeDecimals: "auto" })).toBe("20");
+  });
+
+  it("does not apply a watt precision to kilowatts under 'auto'", () => {
+    // Precision 0 on a watt sensor would otherwise turn 1240 W into "1kW".
+    expect(badgeValue(room, { entity: "sensor.plug_power", badgeDecimals: "auto" })).toBe("1.2kW");
+    const w = hass(
+      { "sensor.p": { state: "512.34", attributes: { unit_of_measurement: "W" } } },
+      { "sensor.p": 1 },
+    );
+    expect(badgeValue(w, { entity: "sensor.p", badgeDecimals: "auto" })).toBe("512.3W");
+  });
+
+  it("caps a registry precision at three decimals", () => {
+    const h = hass(
+      { "sensor.t": { state: "18.123456", attributes: { unit_of_measurement: "°C" } } },
+      { "sensor.t": 6 },
+    );
+    expect(badgeValue(h, { entity: "sensor.t", badgeDecimals: "auto" })).toBe("18.123°");
+  });
+
+  it("treats anything but a whole 0..3 or 'auto' as unset", () => {
+    for (const junk of [4, -1, 1.5, Number.NaN, "1", "two", null]) {
+      expect(
+        badgeValue(room, { entity: "sensor.hall_temp", badgeDecimals: junk as never }),
+      ).toBe("18°");
+    }
+  });
+
+  it("leaves a reading HA words for itself alone", () => {
+    const h = hass({ "light.office": { state: "on", attributes: { brightness: 128 } } });
+    expect(
+      badgeValue(h, { entity: "light.office", attribute: "brightness", badgeDecimals: 2 }),
+    ).toBe("50%");
+  });
+
+  it("reads the registry through the slice the card renders from", () => {
+    // The editor hands badgeValue the real hass; the card hands it the
+    // RenderHass built from it. If the build dropped `entities`, "auto" would
+    // work in the editor and silently fall back on the card (cf. issue #260).
+    const real = {
+      states: { "sensor.hall_temp": { entity_id: "sensor.hall_temp", state: "18.43", attributes: { unit_of_measurement: "°C" } } },
+      entities: { "sensor.hall_temp": { display_precision: 1 } },
+      formatEntityState: () => "",
+    };
+    const rendered = buildRenderHass(
+      real as never,
+      ["sensor.hall_temp"],
+      { getStateAt: () => new Map() } as never,
+      false,
+      0,
+    );
+    expect(badgeValue(rendered, { entity: "sensor.hall_temp", badgeDecimals: "auto" })).toBe("18.4°");
+  });
+
+  it("sizes a decimal reading to fit the default badge", () => {
+    // Per-font-pixel widths built from the measured table below: three digits
+    // at 9999's 0.69 each, plus the "." and "°" allowances rounded up.
+    const perPx = 3 * 0.69 + 0.28 + 0.45;
+    const size = badgeValueSize(34, "18.4°");
+    expect(size).toBe(10);
+    expect(size * perPx).toBeLessThanOrEqual(34 - 3);
+    // Smaller than the whole-number reading, larger than the legibility floor.
+    expect(size).toBeLessThan(badgeValueSize(34, "18°"));
+    // A sixth glyph is where the default badge runs out: two decimals on a
+    // kilowatt reading reach the 6px floor, so that wants a bigger badge.
+    expect(badgeValueSize(34, "1.2kW")).toBe(8);
+    expect(badgeValueSize(34, "1.24kW")).toBe(6);
+  });
 });
 
 describe("badgeValueSize (#106)", () => {
@@ -2606,6 +3394,54 @@ describe("sunlight through the openings", () => {
     // …and out-of-range input cannot widen a gap past its own opening.
     expect(openingSunFraction({ type: "door" }, 4)).toBe(1);
     expect(openingSunFraction({ type: "door" }, -2)).toBe(0);
+  });
+
+  it("reads a roller shutter as the covering it is, not as the glass behind it", () => {
+    // A cover with device_class `shutter` binds as a window that rolls
+    // (openingFromDeviceClass). Glazed by the window default, it used to read
+    // as always-clear however far down it was — so a shutter closed over a
+    // window stopped a lamp's pool and let the midday sun straight through.
+    const shutter = { type: "window", motion: "roll" } as const;
+    expect(openingSunFraction(shutter, 0)).toBe(0);
+    expect(openingSunFraction(shutter, 0.5)).toBeCloseTo(0.5);
+    expect(openingSunFraction(shutter, 1)).toBe(1);
+    // A garage door is the same motion and was never glass to begin with.
+    expect(openingSunFraction({ type: "door", motion: "roll" }, 0)).toBe(0);
+    // Ordinary glass is untouched: only roll motion is the covering case.
+    expect(openingSunFraction({ type: "window", motion: "slide" }, 0)).toBe(1);
+    expect(openingSunFraction({ type: "window" }, 0)).toBe(1);
+    // Glass explicitly declared on a rolling opening still yields to it —
+    // the covering is in front of the glass, so what the glass says is moot.
+    expect(openingSunFraction({ type: "door", glazed: true, motion: "roll" }, 0)).toBe(0);
+  });
+
+  it("gives sunlight and a lamp's pool the same answer on every covered window", () => {
+    // The two layers read one rule (openingGlassIsClear), so they cannot
+    // drift apart again. device_class → {type, motion} per openingFromDeviceClass.
+    const bound = [
+      { dc: "window", o: { type: "window" } },
+      { dc: "shutter", o: { type: "window", motion: "roll" } },
+      { dc: "blind", o: { type: "window", motion: "slide" } },
+      { dc: "garage", o: { type: "door", motion: "roll" } },
+    ] as const;
+    for (const { dc, o } of bound) {
+      const sun = openingSunFraction(o, 0);
+      const glow = glowClearFraction(o as Opening, 0);
+      expect(`${dc}: sun=${sun}`).toBe(`${dc}: sun=${glow}`);
+    }
+  });
+
+  it("openingGlassIsClear is the one rule both light paths ask", () => {
+    expect(openingGlassIsClear({ type: "window" })).toBe(true);
+    expect(openingGlassIsClear({ type: "door" })).toBe(false);
+    expect(openingGlassIsClear({ type: "door", glazed: true })).toBe(true);
+    expect(openingGlassIsClear({ type: "window", glazed: false })).toBe(false);
+    // The covering exception.
+    expect(openingGlassIsClear({ type: "window", motion: "roll" })).toBe(false);
+    // Documented gap: a blind/shade/curtain defaults to `slide`, so a closed
+    // one still reads as clear glass. Pinned so the day it is fixed is a
+    // deliberate change to this line rather than a silent one.
+    expect(openingGlassIsClear({ type: "window", motion: "slide" })).toBe(true);
   });
 
   it("counts the gap a sliding style clears, not the distance a leaf travels", () => {
@@ -3145,12 +3981,20 @@ describe("the shutter badge (issue #74 follow-up)", () => {
 
   const both = { entity: "binary_sensor.win", shutterEntity: "cover.t" };
 
-  it("is earned only by an opening with both entities bound", () => {
+  it("is shown by default only with both entities bound", () => {
     expect(hasShutterMark(win())).toBe(false);
     expect(hasShutterMark(win({ entity: "binary_sensor.win" }))).toBe(false);
-    // A shutter alone has no second entity to reveal — the symbol is it.
+    // A shutter alone has no second entity to reveal, so it starts off —
+    // switching it on here would badge every shutter-only window on upgrade.
     expect(hasShutterMark(win({ shutterEntity: "cover.t" }))).toBe(false);
     expect(hasShutterMark(win(both))).toBe(true);
+  });
+
+  it("can be switched on for a shutter bound alone (issue #293)", () => {
+    // The roll-up without a window contact: raised, only its track line is left.
+    expect(hasShutterMark(win({ shutterEntity: "cover.t", showShutterIcon: true }))).toBe(true);
+    // Switching it on needs a shutter to badge; an opening entity is not one.
+    expect(hasShutterMark(win({ entity: "binary_sensor.win", showShutterIcon: true }))).toBe(false);
   });
 
   it("can be switched off, and off is the only value worth storing", () => {
@@ -3587,39 +4431,272 @@ describe("polygonCentroid", () => {
   });
 });
 
-describe("areaByRoomState (room-tracked devices, e.g. Bermuda presence)", () => {
-  const office = { id: "a1", name: "Office", points: [{ x: 0, y: 0 }] } as Area;
-  const kitchen = { id: "a2", name: "Kitchen", points: [{ x: 10, y: 10 }] } as Area;
-  const areas = [office, kitchen];
-
-  it("matches an Area by exact name", () => {
-    expect(areaByRoomState(areas, "Kitchen")).toBe(kitchen);
+describe("badge and text angles under a rotated plan (issue #387)", () => {
+  it("keeps an unturned badge upright at every rotation", () => {
+    for (const rot of [0, 90, 180, 270]) expect(overlayAngle(0, rot)).toBe(0);
   });
 
-  it("matches case-insensitively and trims whitespace", () => {
-    expect(areaByRoomState(areas, "  office  ")).toBe(office);
-    expect(areaByRoomState(areas, "OFFICE")).toBe(office);
+  it("turns a badge with an angle of its own along with the plan", () => {
+    expect(overlayAngle(45, 0)).toBe(45);
+    expect(overlayAngle(45, 270)).toBe(315);
+    expect(overlayAngle(-30, 90)).toBe(60);
   });
 
-  it("returns undefined for a state that names no Area on this floor", () => {
-    expect(areaByRoomState(areas, "Garage")).toBeUndefined();
-    expect(areaByRoomState(areas, "not_home")).toBeUndefined();
+  it("lets 360 mean 'along the x axis of the drawing'", () => {
+    expect(overlayAngle(360, 0)).toBe(360);
+    expect(overlayAngle(360, 90)).toBe(450);
   });
 
-  it("returns undefined for an empty, unset, or whitespace-only state", () => {
-    expect(areaByRoomState(areas, undefined)).toBeUndefined();
-    expect(areaByRoomState(areas, "")).toBeUndefined();
-    expect(areaByRoomState(areas, "   ")).toBeUndefined();
+  it("turns angled text with the plan but never leaves it upside down", () => {
+    expect(textOverlayAngle(-45, 270)).toBe(45); // 225° read the other way
+    expect(textOverlayAngle(30, 90)).toBe(-60); // 120° read the other way
+    expect(textOverlayAngle(30, 270)).toBe(-60);
+    expect(textOverlayAngle(0, 270)).toBe(0);
   });
 
-  it("returns undefined when there are no areas to match against", () => {
-    expect(areaByRoomState(undefined, "Office")).toBeUndefined();
-    expect(areaByRoomState([], "Office")).toBeUndefined();
+  it("leaves text on the plan as drawn exactly as set", () => {
+    expect(textOverlayAngle(180, 0)).toBe(180);
+    expect(textOverlayAngle(-45, 0)).toBe(-45);
+  });
+});
+
+describe("rotation that follows the screen (issue #237)", () => {
+  it("uses `rotation` for both orientations until an override says otherwise", () => {
+    const c = { rotation: 270 } as FloorplanCardConfig;
+    expect(resolvePlanRotation(c, true)).toBe(270);
+    expect(resolvePlanRotation(c, false)).toBe(270);
   });
 
-  it("skips an area with no name rather than matching it against an empty state", () => {
-    const unnamed = { id: "a3", points: [{ x: 5, y: 5 }] } as Area;
-    expect(areaByRoomState([unnamed], "")).toBeUndefined();
+  it("takes the override for the orientation it names, and only that one", () => {
+    const c = { rotation: 0, rotationPortrait: 270 } as FloorplanCardConfig;
+    expect(resolvePlanRotation(c, true)).toBe(270);
+    expect(resolvePlanRotation(c, false)).toBe(0); // landscape keeps the base
+    const both = { rotation: 0, rotationPortrait: 270, rotationLandscape: 90 } as FloorplanCardConfig;
+    expect(resolvePlanRotation(both, true)).toBe(270);
+    expect(resolvePlanRotation(both, false)).toBe(90);
+  });
+
+  it("honours an override of 0 rather than reading it as unset", () => {
+    // "0° on a portrait screen" is a real instruction on a plan that is
+    // otherwise rotated — the case the reporter is in.
+    const c = { rotation: 270, rotationPortrait: 0 } as FloorplanCardConfig;
+    expect(resolvePlanRotation(c, true)).toBe(0);
+    expect(resolvePlanRotation(c, false)).toBe(270);
+  });
+
+  it("stays on the base rotation when the orientation is unknown", () => {
+    // No window to ask. Guessing would rotate the plan on a wrong guess.
+    const c = { rotation: 90, rotationPortrait: 180 } as FloorplanCardConfig;
+    expect(resolvePlanRotation(c, undefined)).toBe(90);
+  });
+
+  it("reads an empty YAML override as unset, not as 0° (review of #237)", () => {
+    // `rotationPortrait:` with nothing after it parses to null, and the card's
+    // numeric guard lets nullish through. Read as a value it normalizes to 0
+    // and silently cancels the base rotation — the one thing an unset
+    // override must never do.
+    const c = { rotation: 270, rotationPortrait: null } as unknown as FloorplanCardConfig;
+    expect(resolvePlanRotation(c, true)).toBe(270);
+    expect(resolvePlanRotation(c, false)).toBe(270);
+    const l = { rotation: 90, rotationLandscape: null } as unknown as FloorplanCardConfig;
+    expect(resolvePlanRotation(l, false)).toBe(90);
+    // An explicit 0 is still an explicit 0 — that distinction is the point.
+    expect(resolvePlanRotation({ rotation: 270, rotationPortrait: 0 } as FloorplanCardConfig, true)).toBe(0);
+  });
+
+  it("normalizes an override the same way `rotation` is normalized", () => {
+    expect(resolvePlanRotation({ rotationPortrait: 450 } as FloorplanCardConfig, true)).toBe(90);
+    expect(resolvePlanRotation({ rotationPortrait: -90 } as FloorplanCardConfig, true)).toBe(270);
+    expect(resolvePlanRotation({ rotationPortrait: 45 } as FloorplanCardConfig, true)).toBe(0);
+  });
+
+  it("a config with no rotation at all is unaffected, whatever the screen", () => {
+    expect(resolvePlanRotation({} as FloorplanCardConfig, true)).toBe(0);
+    expect(resolvePlanRotation({} as FloorplanCardConfig, false)).toBe(0);
+    expect(resolvePlanRotation({} as FloorplanCardConfig, undefined)).toBe(0);
+  });
+});
+
+describe("subscribing to the screen's orientation (review of #237)", () => {
+  // MediaQueryList only became an EventTarget in Safari 14 / Chrome 39, and
+  // the devices this feature is for — wall tablets, old phones — are the ones
+  // most likely to predate that. Calling a missing method would throw out of
+  // connectedCallback and take the card's whole render with it.
+  const fn = () => {};
+
+  it("uses the modern API when it is there, and unsubscribes through it", () => {
+    const calls: string[] = [];
+    const q = {
+      addEventListener: (t: string) => calls.push(`add:${t}`),
+      removeEventListener: (t: string) => calls.push(`remove:${t}`),
+      // Present too, as on any current browser — and must not be the one used.
+      addListener: () => calls.push("legacy-add"),
+      removeListener: () => calls.push("legacy-remove"),
+    };
+    subscribeOrientation(q, fn)();
+    expect(calls).toEqual(["add:change", "remove:change"]);
+  });
+
+  it("falls back to addListener where that is all there is", () => {
+    const calls: string[] = [];
+    const q = {
+      addListener: () => calls.push("add"),
+      removeListener: () => calls.push("remove"),
+    };
+    subscribeOrientation(q, fn)();
+    expect(calls).toEqual(["add", "remove"]);
+  });
+
+  it("never crosses the two — a legacy listener is removed the legacy way", () => {
+    // Crossing them leaves the listener attached to a card that is gone.
+    const seen: string[] = [];
+    const q = {
+      addListener: () => seen.push("add"),
+      removeListener: () => seen.push("remove"),
+      removeEventListener: () => seen.push("WRONG"),
+    };
+    subscribeOrientation(q, fn)();
+    expect(seen).not.toContain("WRONG");
+  });
+
+  it("subscribes to nothing, quietly, when neither API exists", () => {
+    // The card reads the query before subscribing, so this case still renders
+    // at the right rotation — it just stops following the device being turned.
+    expect(() => subscribeOrientation({}, fn)()).not.toThrow();
+  });
+
+  it("hands the listener straight through, so it is the one removed", () => {
+    let held: unknown;
+    const q = {
+      addEventListener: (_t: string, f: unknown) => { held = f; },
+      removeEventListener: (_t: string, f: unknown) => { expect(f).toBe(held); },
+    };
+    subscribeOrientation(q, fn)();
+    expect(held).toBe(fn);
+  });
+});
+
+describe("a room's own zoom level (issue #222)", () => {
+  // A 10x10 room in the middle of a 100x100 canvas: fits at the 4x cap, so
+  // every difference below is the explicit scale rather than the fit.
+  const room = [{ x: 45, y: 45 }, { x: 55, y: 45 }, { x: 55, y: 55 }, { x: 45, y: 55 }];
+
+  it("uses the room's scale instead of the fit, and still centres it", () => {
+    const t = areaZoomTransform(room, 100, 100, 0, undefined, undefined, 7);
+    expect(t.scale).toBe(7);
+    // Centre stays the centre — this sets how close, not where.
+    expect(t.txPercent).toBeCloseTo(50 - 7 * 0.5 * 100);
+    expect(t.tyPercent).toBeCloseTo(50 - 7 * 0.5 * 100);
+  });
+
+  it("can ask for less than the fit as well as more", () => {
+    // The long-thin-room case in reverse: the fit is not always too far out.
+    expect(areaZoomTransform(room, 100, 100, 0, undefined, undefined, 1.5).scale).toBe(1.5);
+  });
+
+  it("falls back to the fit when the room has no zoom of its own", () => {
+    expect(areaZoomTransform(room, 100, 100, 0, undefined, undefined, undefined)).toEqual(
+      areaZoomTransform(room, 100, 100, 0),
+    );
+  });
+
+  it("resolves and clamps what a config may hold", () => {
+    expect(resolveAreaZoom({ zoom: 6 })).toBe(6);
+    expect(resolveAreaZoom({ zoom: 99 })).toBe(MAX_AREA_ZOOM);
+    // Below 1 would zoom out past the whole plan; that is the zoom-out button.
+    expect(resolveAreaZoom({ zoom: 0.2 })).toBe(1);
+    // No zoom, and nonsense from a hand-edited config, both leave the fit be.
+    expect(resolveAreaZoom({})).toBeUndefined();
+    expect(resolveAreaZoom({ zoom: NaN })).toBeUndefined();
+    expect(resolveAreaZoom({ zoom: Infinity })).toBeUndefined();
+  });
+});
+
+describe("overlay size while zoomed (issue #222)", () => {
+  it("holds the overlay at its full-plan size by default, as it always has", () => {
+    expect(zoomedOverlayScale(4)).toBeCloseTo(0.25);
+    expect(zoomedOverlayScale(4, DEFAULT_ZOOMED_OVERLAY_SCALE)).toBeCloseTo(0.25);
+  });
+
+  it("multiplies that counter-scale, so badges can grow when zoomed in", () => {
+    expect(zoomedOverlayScale(4, 2)).toBeCloseTo(0.5); // twice full-plan size
+    expect(zoomedOverlayScale(4, 0.5)).toBeCloseTo(0.125); // half of it
+  });
+
+  it("does nothing at full plan — the setting is about the zoomed view", () => {
+    // Otherwise setting it would resize every plan the moment it was set.
+    expect(zoomedOverlayScale(1, 2)).toBe(1);
+    expect(zoomedOverlayScale(0.5, 2)).toBe(1);
+  });
+
+  it("rides the zoom under `auto`, which is the multiplier a config cannot name", () => {
+    // Counter-scale 1: the overlay is carried by the zoom transform, so a
+    // badge ends up bigger by exactly the factor its room was zoomed by.
+    expect(zoomedOverlayScale(4, "auto")).toBe(1);
+    expect(zoomedOverlayScale(1.32, "auto")).toBe(1);
+    // Badge size and the gaps between badges then grow by the same factor, so
+    // a room reads larger without its devices crowding each other any worse
+    // than they did at full plan. A fixed multiplier cannot do that: the
+    // fitted zoom differs room by room.
+    expect(zoomedOverlayScale(4, 4)).toBe(zoomedOverlayScale(4, "auto"));
+    // And it still says nothing at full plan.
+    expect(zoomedOverlayScale(1, "auto")).toBe(1);
+  });
+
+  it("ignores a value that would poison the custom property it lands in", () => {
+    // --fp-inv-zoom:NaN invalidates the property, and .item's transform is
+    // built from it — every badge would lose its centring, not just its size.
+    expect(zoomedOverlayScale(4, NaN)).toBeCloseTo(0.25);
+    expect(zoomedOverlayScale(4, 0)).toBeCloseTo(0.25);
+    expect(zoomedOverlayScale(4, -2)).toBeCloseTo(0.25);
+    expect(zoomedOverlayScale(NaN, 2)).toBe(1);
+  });
+});
+
+describe("areaLabelPoint", () => {
+  it("does not move a room name when an extra vertex splits a straight wall", () => {
+    const rect = [{ x: 0, y: 0 }, { x: 10, y: 0 }, { x: 10, y: 20 }, { x: 0, y: 20 }];
+    const subdivided = [rect[0]!, { x: 3, y: 0 }, ...rect.slice(1)];
+    expect(areaLabelPoint(subdivided)).toEqual(areaLabelPoint(rect));
+    expect(polygonCentroid(subdivided)).not.toEqual(polygonCentroid(rect));
+  });
+
+  it("agrees with the vertex mean on a rectangle", () => {
+    const rect = [{ x: 0, y: 0 }, { x: 10, y: 0 }, { x: 10, y: 20 }, { x: 0, y: 20 }];
+    expect(areaLabelPoint(rect)).toEqual({ x: 5, y: 10 });
+  });
+
+  it("centres on the floor of an L-shaped room, not on its corners", () => {
+    // The kitchen that surfaced this: four of six vertices sit on the right,
+    // so the vertex mean lands at x=300 — outside the room's visual middle.
+    const kitchen = [
+      { x: 80, y: 120 }, { x: 460, y: 120 }, { x: 460, y: 260 },
+      { x: 360, y: 260 }, { x: 360, y: 420 }, { x: 80, y: 420 },
+    ];
+    const p = areaLabelPoint(kitchen);
+    expect(p.x).toBeCloseTo(247.1, 1);
+    expect(p.y).toBeCloseTo(258.6, 1);
+    expect(polygonCentroid(kitchen).x).toBe(300);
+  });
+
+  it("does not care which way the polygon winds", () => {
+    const cw = [{ x: 0, y: 0 }, { x: 10, y: 0 }, { x: 10, y: 20 }, { x: 0, y: 20 }];
+    expect(areaLabelPoint([...cw].reverse())).toEqual(areaLabelPoint(cw));
+  });
+
+  it("falls back to the vertex mean when the centroid escapes a U-shaped room", () => {
+    // Centre of mass sits in the notch between the arms, outside the polygon.
+    const u = [
+      { x: 0, y: 0 }, { x: 30, y: 0 }, { x: 30, y: 30 }, { x: 20, y: 30 },
+      { x: 20, y: 10 }, { x: 10, y: 10 }, { x: 10, y: 30 }, { x: 0, y: 30 },
+    ];
+    expect(areaLabelPoint(u)).toEqual(polygonCentroid(u));
+  });
+
+  it("falls back for a polygon with no area", () => {
+    const line = [{ x: 0, y: 0 }, { x: 10, y: 0 }, { x: 20, y: 0 }];
+    expect(areaLabelPoint(line)).toEqual({ x: 10, y: 0 });
+    expect(areaLabelPoint([])).toEqual({ x: 0, y: 0 });
   });
 });
 
@@ -3706,44 +4783,6 @@ const emptyFloor = (): Floor =>
     trackers: [],
     areas: [],
   }) as unknown as Floor;
-
-describe("applyManualZoom (Marco's fork, card zoom controls)", () => {
-  it("returns the zoom unchanged at multiplier 1", () => {
-    const zoom = { scale: 2, txPercent: -30, tyPercent: 10 };
-    expect(applyManualZoom(zoom, 1)).toEqual(zoom);
-  });
-
-  it("multiplies the identity zoom's scale directly, with no pan shift", () => {
-    // Identity has txPercent/tyPercent 0, so 50 - m*(50-0) = 50 - 50m; at
-    // m=2 that's -50, i.e. the plan's own center (50%) shifts to keep the
-    // canvas center in view at 2x -- correct, not "no shift", but simple to
-    // hand-check against the formula directly.
-    const t = applyManualZoom(IDENTITY_ZOOM, 2);
-    expect(t.scale).toBe(2);
-    expect(t.txPercent).toBe(50 - 2 * 50);
-    expect(t.tyPercent).toBe(50 - 2 * 50);
-  });
-
-  it("re-centers on the same point a prior zoom already centered on", () => {
-    // A zoom already centered (txPercent/tyPercent land back on 50 at its own
-    // scale, same as the areaZoomTransform "centered room" test) stays
-    // centered after an additional manual multiplier -- 50 - m*(50-50) = 50.
-    const centered = { scale: 4, txPercent: 50, tyPercent: 50 };
-    const t = applyManualZoom(centered, 1.5);
-    expect(t.scale).toBe(6);
-    expect(t.txPercent).toBe(50);
-    expect(t.tyPercent).toBe(50);
-  });
-
-  it("does not clamp to the plan's edges the way areaZoomTransform's own scale does", () => {
-    // A pan already at the clamped edge (0) moves *past* 0 under extra manual
-    // zoom, on purpose -- see the function's own doc comment.
-    const edge = { scale: 4, txPercent: 0, tyPercent: 0 };
-    const t = applyManualZoom(edge, 2);
-    expect(t.txPercent).toBe(50 - 2 * 50);
-    expect(t.tyPercent).toBe(50 - 2 * 50);
-  });
-});
 
 describe("floorContentBounds (Marco's fork, fitFloor)", () => {
   it("returns null for a floor with nothing on it", () => {
@@ -3871,6 +4910,53 @@ describe("renderArea", () => {
   it("keeps the resting opacity when activeOpacity is unset (#6)", () => {
     const markup = flattenMarkup(renderArea({ id: "a", points: square, opacity: 0.2 }, "#4caf50"));
     expect(markup).toContain("fill-opacity=0.2");
+  });
+
+  describe("with a room tint (roomTints: auto)", () => {
+    const tint = { color: "var(--fp-room-tint-2, #3f86c4)", opacity: 0.18 };
+
+    it("rests at the tint instead of the accent", () => {
+      const markup = flattenMarkup(renderArea({ id: "a", points: square }, undefined, tint));
+      expect(markup).toContain(`fill=${tint.color}`);
+      expect(markup).toContain("fill-opacity=0.18");
+      expect(markup).not.toContain(SKIN_ACCENT);
+    });
+
+    it("never paints over a room's own colour, even if a caller passes one", () => {
+      const markup = flattenMarkup(
+        renderArea({ id: "a", points: square, color: "#ff0000", opacity: 0.6 }, undefined, tint)
+      );
+      expect(markup).toContain("fill=#ff0000");
+      expect(markup).toContain("fill-opacity=0.6");
+    });
+
+    it("keeps an outdoor zone's default colour, as it would an explicit one", () => {
+      const markup = flattenMarkup(
+        renderArea({ id: "a", points: square, zoneKind: "lawn" }, undefined, tint)
+      );
+      expect(markup).toContain("fill=#4CAF50");
+      expect(markup).not.toContain("fill-opacity=0.18");
+    });
+
+    it("still tints an indoor zone, which has no default colour", () => {
+      const markup = flattenMarkup(
+        renderArea({ id: "a", points: square, zoneKind: "indoor" }, undefined, tint)
+      );
+      expect(markup).toContain(`fill=${tint.color}`);
+    });
+
+    it("gives way to a live fill and its activeOpacity", () => {
+      const a = { id: "a", points: square, activeOpacity: 0.5 };
+      const markup = flattenMarkup(renderArea(a, "#4caf50", tint));
+      expect(markup).toContain("fill=#4caf50");
+      expect(markup).toContain("fill-opacity=0.5");
+    });
+
+    it("stays the fill under highlight: border, where the live colour goes to the outline", () => {
+      const a = { id: "a", points: square, highlight: "border" as const };
+      const markup = flattenMarkup(renderArea(a, "#4caf50", tint));
+      expect(markup).toContain(`fill=${tint.color}`);
+    });
   });
 
   it("never strokes — the outline is renderAreaBorder's pass, above the walls", () => {
@@ -4383,6 +5469,33 @@ describe("shutterStyleOf (issue #74)", () => {
   });
 });
 
+describe("entitySupportsGlow", () => {
+  const entity = (state: string, attributes: Record<string, unknown> = {}) => ({ state, attributes });
+
+  it("a light supports a pool through its colour modes, even while off or unavailable", () => {
+    expect(entitySupportsGlow(entity("off", { supported_color_modes: ["onoff"] }))).toBe(true);
+    expect(entitySupportsGlow(entity("unavailable", { supported_color_modes: ["brightness"] }))).toBe(true);
+    expect(entitySupportsGlow(entity("on", { supported_color_modes: ["hs", "color_temp"] }))).toBe(true);
+  });
+
+  it("a switch supports a pool because on and off are its whole state", () => {
+    expect(entitySupportsGlow(entity("off"))).toBe(true);
+    expect(entitySupportsGlow(entity("on"))).toBe(true);
+    expect(entitySupportsGlow(entity("on", { device_class: "outlet" }))).toBe(true);
+    expect(entitySupportsGlow(entity("off", { device_class: "switch" }))).toBe(true);
+    expect(entitySupportsGlow(entity("unavailable", { device_class: "outlet" }))).toBe(true);
+  });
+
+  it("a reading does not, whatever its current state", () => {
+    expect(entitySupportsGlow(entity("21.5", { unit_of_measurement: "°C", device_class: "temperature" }))).toBe(false);
+    expect(entitySupportsGlow(entity("on", { device_class: "motion" }))).toBe(false);
+    expect(entitySupportsGlow(entity("on", { device_class: "door" }))).toBe(false);
+    expect(entitySupportsGlow(entity("off", { hvac_modes: ["off", "heat"] }))).toBe(false);
+    expect(entitySupportsGlow(entity("open"))).toBe(false);
+    expect(entitySupportsGlow(undefined)).toBe(false);
+  });
+});
+
 describe("glowPaint (issue #6)", () => {
   const light = (state: string, attributes: Record<string, unknown> = {}) =>
     ({ entity_id: "light.x", state, attributes }) as never;
@@ -4561,6 +5674,69 @@ describe("lightBadgePaint (#106)", () => {
 // Issue #145 meets #143: a two-panel slider has two sensors and its leaves do
 // not travel the full width, so neither the amount nor the leaf count could be
 // read off `entity` alone.
+describe("a fixed opening and a partial sash, as gaps (issue #218)", () => {
+  const win = (extra: Partial<Opening>) =>
+    ({ id: "o", type: "window", x: 0, y: 0, length: 100, angle: 0, ...extra }) as Opening;
+
+  it("a fixed opening is never a gap, whatever a sensor says", () => {
+    const f = win({ motion: "fixed" });
+    expect(openingClearFraction(f, 0)).toBe(0);
+    expect(openingClearFraction(f, 1)).toBe(0);
+    expect(openingClearSpan(f, 1)).toEqual([0.5, 0.5]);
+  });
+
+  it("but it is still glass, so light goes straight through it", () => {
+    // The distinction the feature turns on: no *airflow* gap, full daylight.
+    const f = win({ motion: "fixed" });
+    expect(glowClearFraction(f, 0)).toBe(1);
+    expect(openingSunFraction(f, openingClearFraction(f, 0))).toBe(1);
+  });
+
+  it("an opaque fixed panel is neither a gap nor a window", () => {
+    const f = win({ motion: "fixed", glazed: false });
+    expect(glowClearFraction(f, 1)).toBe(0);
+    expect(openingSunFraction(f, openingClearFraction(f, 1))).toBe(0);
+  });
+
+  it("a half-width sash swung wide open clears half the opening", () => {
+    const half = win({ sash: "single", sashSpan: 0.5 });
+    expect(openingClearFraction(half, 1)).toBeCloseTo(0.5);
+    expect(openingClearFraction(half, 0.5)).toBeCloseTo(0.25);
+    expect(openingClearFraction(half, 0)).toBe(0);
+  });
+
+  it("and clears it at its own jamb, where the sash is — not in the middle", () => {
+    const half = win({ sash: "single", sashSpan: 0.5 });
+    expect(openingClearSpan(half, 1)).toEqual([0, 0.5]);
+    // flipH hangs the sash on the other jamb, so the clear half moves with it.
+    expect(openingClearSpan(win({ sash: "single", sashSpan: 0.5, flipH: true }), 1)).toEqual([
+      0.5, 1,
+    ]);
+  });
+
+  it("a full-width sash keeps the centred span every plan already lights by", () => {
+    const full = win({ sash: "single" });
+    expect(openingClearFraction(full, 1)).toBe(1);
+    expect(openingClearSpan(full, 0.5)).toEqual([0.25, 0.75]);
+  });
+
+  it("clamps a nonsense span rather than drawing a sliver or an inside-out sash", () => {
+    expect(openingSashSpan(win({ sash: "single", sashSpan: 0 }))).toBe(MIN_SASH_SPAN);
+    expect(openingSashSpan(win({ sash: "single", sashSpan: -3 }))).toBe(MIN_SASH_SPAN);
+    expect(openingSashSpan(win({ sash: "single", sashSpan: 4 }))).toBe(1);
+    expect(openingSashSpan(win({ sash: "single", sashSpan: NaN }))).toBe(1);
+  });
+
+  it("is ignored where there is no leftover pane to describe", () => {
+    // A double splits the frame between its leaves; a slider and a roll-up
+    // have panel arithmetic of their own.
+    expect(openingSashSpan(win({ sash: "double", sashSpan: 0.4 }))).toBe(1);
+    expect(openingSashSpan(win({ motion: "slide", sashSpan: 0.4 }))).toBe(1);
+    expect(openingSashSpan(win({ motion: "roll", sashSpan: 0.4 }))).toBe(1);
+    expect(openingClearFraction(win({ sash: "double", sashSpan: 0.4 }), 1, 1)).toBe(1);
+  });
+});
+
 describe("openingClearFraction (#145 / #143)", () => {
   const slider = (sliderStyle: string): Opening =>
     ({ id: "o", type: "window", motion: "slide", sliderStyle, x: 300, y: 300, length: 200, angle: 0 }) as Opening;
@@ -5192,7 +6368,6 @@ describe("styling hooks reach the DOM (issue #105)", () => {
 });
 
 describe("renderGlowMask — furniture is dimmed, not blacked out (#108, #106)", () => {
-
   const twoPieces = () =>
     flattenMarkup(
       renderGlowMask(
@@ -5206,21 +6381,21 @@ describe("renderGlowMask — furniture is dimmed, not blacked out (#108, #106)",
       )
     );
 
-  it("shades a rotated rect per furniture piece, ellipse for round types", () => {
+  it("shades each piece's own symbol geometry, rotated into place", () => {
     const markup = twoPieces();
     expect(markup).toContain("id=gm");
-    expect(markup).toContain("rotate(90 300 200)");
+    expect(markup).toContain("rotate(90)");
     expect(markup).toContain("<ellipse");
     // Explicit region, not the viewport default (the issue #102 lesson).
     expect(markup).toContain("width=1016");
   });
 
-  // The footprint comes off the symbol now (issue #90), not off a hard-coded
-  // list of the three round built-ins — so a contributed round piece casts a
-  // round shadow without anyone editing this file.
-  it("takes a config symbol's own footprint, not just the built-in round ones", () => {
+  // The mask is the symbol's own geometry now (#248), so a contributed round
+  // piece dims its ellipse and a crate dims its rect, with no hard-coded list
+  // of round built-ins for anyone to keep in sync.
+  it("uses a config symbol's own geometry, not a list of round built-ins", () => {
     const catalog = symbolCatalog({
-      pouffe: { id: "pouffe", footprint: "ellipse", parts: [{ ellipse: [50, 50, 50, 50] }] },
+      pouffe: { id: "pouffe", parts: [{ ellipse: [50, 50, 50, 50], role: "body" }] },
       crate: { id: "crate", parts: [{ rect: [0, 0, 100, 100] }] },
     });
     const round = flattenMarkup(
@@ -5233,6 +6408,103 @@ describe("renderGlowMask — furniture is dimmed, not blacked out (#108, #106)",
     );
     expect(round).toContain("<ellipse");
     expect(square).not.toContain("<ellipse");
+  });
+
+  // This is the whole point of #248: a mask cut from the sectional's own
+  // polygon dims the L's notch as floor, while the axis-aligned bounding box
+  // the mask used to cut would have dimmed that empty arm of the L too.
+  it("cuts the sectional's L silhouette, notch and all", () => {
+    const markup = flattenMarkup(
+      renderGlowMask([{ id: "l", type: "sectional", x: 0, y: 0, w: 230, h: 180 }] as never,
+        1000, 600, "gm")
+    );
+    // The L's inner corner sits at 58/100 across and 55/100 down the authoring
+    // box (58 × 2.3 − 115, 55 × 1.8 − 90). Only the symbol's own polygon
+    // produces that vertex; a bounding-box rect never would. Read numerically:
+    // the mapper's arithmetic lands on 18.399999999999977, and a regex over
+    // that would be a test of float printing rather than of the geometry.
+    expect(markup).toContain("<polygon");
+    const pts = /points=([-\d.,\s]+)/.exec(markup)?.[1] ?? "";
+    const vertices = pts.trim().split(/\s+/).map((v) => v.split(",").map(Number));
+    expect(
+      vertices.some(([x, y]) => Math.abs(x - 18.4) < 1e-6 && Math.abs(y - 9) < 1e-6)
+    ).toBe(true);
+  });
+
+  // An open path has no interior to dim, but SVG does not agree: it closes one
+  // implicitly to fill it. So a contributed `role: "body"` path left open — a
+  // tub's rim, a curved backrest — would paint a black wedge into the mask
+  // that the furniture glyph itself never draws (#248's cover image).
+  it("leaves an open path unfilled in the mask whatever its role claims", () => {
+    const catalog = symbolCatalog({
+      rim: {
+        id: "rim",
+        parts: [
+          { rect: [0, 0, 100, 100] },
+          { path: [["M", 10, 10], ["C", 50, 50, 80, 20, 90, 90]], role: "body" },
+        ],
+      },
+    });
+    const markup = flattenMarkup(
+      renderGlowMask([{ id: "r", type: "rim", x: 0, y: 0, w: 100, h: 100 }] as never,
+        100, 100, "gm", catalog)
+    );
+    const path = /<path[\s\S]*?\/>/.exec(markup)?.[0] ?? "";
+    expect(path).toContain("fill=none");
+    expect(path).not.toContain("fill=#000");
+    // The closed sibling still dims, so this is not a mask that went missing.
+    expect(markup).toContain(`fill-opacity=${1 - FURNITURE_GLOW_TRANSMISSION}`);
+  });
+
+  // `Z` at the end of the command list is not proof the whole path is sealed:
+  // a subpath left open before a fresh `M` gets the same implicit closing.
+  it("treats a path with any open subpath as open", () => {
+    const catalog = symbolCatalog({
+      mixed: {
+        id: "mixed",
+        parts: [
+          {
+            path: [["M", 0, 0], ["L", 100, 0], ["M", 0, 50], ["L", 100, 50], ["Z"]],
+            role: "body",
+          },
+        ],
+      },
+      sealed: {
+        id: "sealed",
+        parts: [
+          {
+            path: [["M", 0, 0], ["L", 100, 0], ["L", 100, 40], ["Z"],
+                   ["M", 0, 50], ["L", 100, 50], ["L", 100, 90], ["Z"]],
+            role: "body",
+          },
+        ],
+      },
+    });
+    const mask = (type: string) =>
+      flattenMarkup(
+        renderGlowMask([{ id: "m", type, x: 0, y: 0, w: 100, h: 100 }] as never,
+          100, 100, "gm", catalog)
+      );
+    const blocked = `fill-opacity=${1 - FURNITURE_GLOW_TRANSMISSION}`;
+    expect(mask("mixed")).toContain("fill=none");
+    expect(mask("mixed")).not.toContain(blocked);
+    // Every subpath sealed is the case this guard must still let through.
+    expect(mask("sealed")).toContain(blocked);
+  });
+
+  // The mask group is geometry a filter reads, not the furniture the user
+  // sees. Carrying `data-entity` would let an unscoped card-mod rule aimed at
+  // a light repaint the mask source and bend the pool it cuts.
+  it("keeps card-mod's styling hooks off the mask source", () => {
+    const markup = flattenMarkup(
+      renderGlowMask(
+        [{ id: "s", type: "sofa", entity: "light.kitchen", x: 0, y: 0, w: 100, h: 50 }] as never,
+        100, 100, "gm"
+      )
+    );
+    expect(markup).toContain("fp-furniture-mask");
+    expect(markup).not.toContain("data-entity");
+    expect(markup).not.toContain("data-id");
   });
 
   // This is the guard in *both* directions, and the reason the level is a
@@ -5322,6 +6594,76 @@ describe("renderGlow (issue #6)", () => {
     expect(
       flattenMarkup(renderGlow(item(), { color: "#fff", opacity: 0.4, radius: DEFAULT_GLOW_RADIUS }, "g")),
     ).toContain('class="fp-glow"');
+  });
+});
+
+describe("itemHiddenUntilZoomed (issue #222)", () => {
+  // A room across the top-left quadrant of a 1000x600 plan.
+  const living: Area = {
+    id: "a1",
+    name: "Living",
+    points: [
+      { x: 100, y: 100 },
+      { x: 500, y: 100 },
+      { x: 500, y: 400 },
+      { x: 100, y: 400 },
+    ],
+  };
+  const kitchen: Area = {
+    id: "a2",
+    name: "Kitchen",
+    points: [
+      { x: 600, y: 100 },
+      { x: 900, y: 100 },
+      { x: 900, y: 400 },
+      { x: 600, y: 400 },
+    ],
+  };
+  const inside = { showOnlyWhenZoomed: true, x: 300, y: 250 };
+  const outside = { showOnlyWhenZoomed: true, x: 800, y: 250 };
+
+  it("leaves an ordinary device alone at every zoom", () => {
+    expect(itemHiddenUntilZoomed({ x: 300, y: 250 }, undefined)).toBe(false);
+    expect(itemHiddenUntilZoomed({ x: 300, y: 250 }, living)).toBe(false);
+    // Explicitly off is the same as unset.
+    expect(itemHiddenUntilZoomed({ showOnlyWhenZoomed: false, x: 300, y: 250 }, living)).toBe(false);
+  });
+
+  it("hides a flagged device on the full plan", () => {
+    expect(itemHiddenUntilZoomed(inside, undefined)).toBe(true);
+  });
+
+  it("shows it in its own room and nowhere else", () => {
+    expect(itemHiddenUntilZoomed(inside, living)).toBe(false);
+    expect(itemHiddenUntilZoomed(inside, kitchen)).toBe(true);
+    expect(itemHiddenUntilZoomed(outside, living)).toBe(true);
+    expect(itemHiddenUntilZoomed(outside, kitchen)).toBe(false);
+  });
+
+  it("takes the room by id or by name when one is given", () => {
+    // A device drawn outside every polygon — the porch doorbell — is reachable
+    // only this way, which is the whole reason `area` exists.
+    const porch = { showOnlyWhenZoomed: true, area: "a1", x: 960, y: 560 };
+    expect(itemHiddenUntilZoomed(porch, living)).toBe(false);
+    expect(itemHiddenUntilZoomed(porch, kitchen)).toBe(true);
+    expect(itemHiddenUntilZoomed({ ...porch, area: "Living" }, living)).toBe(false);
+    expect(itemHiddenUntilZoomed({ ...porch, area: "Living" }, kitchen)).toBe(true);
+  });
+
+  it("lets the named room override where the device is drawn", () => {
+    // Sitting in the Living polygon but assigned to the Kitchen: the name wins,
+    // otherwise `area` could only ever add rooms and never correct one.
+    const assigned = { showOnlyWhenZoomed: true, area: "a2", x: 300, y: 250 };
+    expect(itemHiddenUntilZoomed(assigned, kitchen)).toBe(false);
+    expect(itemHiddenUntilZoomed(assigned, living)).toBe(true);
+  });
+
+  it("stays hidden when there is no room it could belong to", () => {
+    // Fails hidden rather than falling back to "always show": a degenerate
+    // polygon is not a room, and neither is a plan with no areas drawn on it.
+    const degenerate: Area = { id: "a3", points: [{ x: 0, y: 0 }, { x: 10, y: 0 }] };
+    expect(itemHiddenUntilZoomed(inside, degenerate)).toBe(true);
+    expect(itemHiddenUntilZoomed(inside, { id: "a4", points: [] })).toBe(true);
   });
 });
 
@@ -5615,6 +6957,69 @@ describe("stairs that change floor (issue #121)", () => {
     expect(furnitureFloorTarget(stairs("down"), two, "g")).toBeUndefined();
   });
 });
+
+describe("a text label can show an entity's value (issue #225)", () => {
+  const label = (t: Partial<FloorText>) =>
+    textLabel(livingArea(), { text: "", ...t } as FloorText);
+
+  it("draws the words as typed when nothing is bound", () => {
+    expect(label({ text: "Kitchen" })).toBe("Kitchen");
+    // Every text drawn before this existed keeps working, empty included.
+    expect(label({ text: "" })).toBe("");
+  });
+
+  it("always returns a string, even with no words stored at all", () => {
+    // The editor stores an emptied optional text field as absent rather than
+    // as "", so an unbound label can arrive with no `text` key — and callers
+    // interpolate the result straight into markup.
+    expect(textLabel(livingArea(), { entity: undefined } as FloorText)).toBe("");
+    expect(textLabel(livingArea(), {} as FloorText)).toBe("");
+    // …and with an entity bound, missing words just mean no prefix.
+    expect(textLabel(livingArea(), { entity: TEMP } as FloorText)).toBe("17.9 °C");
+  });
+
+  it("draws the reading when an entity is bound and there are no words", () => {
+    // HA's own formatter, so units and display precision come for free —
+    // which is what the reporter's `| round(1)` template was reaching for.
+    expect(label({ entity: TEMP })).toBe("17.9 °C");
+  });
+
+  it("uses the words as a prefix when both are given", () => {
+    expect(label({ text: "Outside", entity: TEMP })).toBe("Outside 17.9 °C");
+    // A space, not the " · " a device puts between its own readings: this is
+    // one reading with a name, not a list.
+    expect(label({ text: "Outside", entity: TEMP })).not.toContain("·");
+  });
+
+  it("reads an attribute instead of the state when asked", () => {
+    const h = livingArea();
+    (h.states[TEMP]!.attributes as Record<string, unknown>).battery = 84;
+    expect(textLabel(h, { text: "", entity: TEMP, attribute: "battery" } as FloorText)).toBe("84");
+    expect(textLabel(h, { text: "Batt", entity: TEMP, attribute: "battery" } as FloorText)).toBe(
+      "Batt 84"
+    );
+  });
+
+  it("says so when the entity is missing, rather than going blank", () => {
+    expect(label({ entity: "sensor.gone" })).toBe("—");
+    expect(label({ text: "PV", entity: "sensor.gone" })).toBe("PV —");
+  });
+
+  it("ignores an attribute with no entity to read it from", () => {
+    expect(label({ text: "Hall", attribute: "battery" })).toBe("Hall");
+  });
+
+  it("is watched, or the number would freeze on the plan", () => {
+    const got = collectWatchedEntities({
+      texts: [
+        { id: "t1", x: 0, y: 0, text: "PV", entity: TEMP },
+        { id: "t2", x: 0, y: 0, text: "just words" },
+      ],
+    } as unknown as FloorplanCardConfig);
+    expect([...got]).toEqual([TEMP]);
+  });
+});
+
 describe("hide by condition (checkHideCondition)", () => {
   // Signature: (evalState, mode, stateMatch, operator, threshold, invert)
 
@@ -5834,5 +7239,481 @@ describe("hide by condition, through the card's own entry points", () => {
       ],
     } as unknown as FloorplanCardConfig);
     for (const id of [RADIATOR, OUTSIDE, "sensor.a", "sensor.b"]) expect(ids.has(id)).toBe(true);
+  });
+
+  it("watches every entity a furniture visibility condition names (issue #310)", () => {
+    const ids = collectWatchedEntities({
+      floors: [
+        {
+          id: "f1",
+          name: "Main",
+          walls: [],
+          openings: [],
+          items: [],
+          texts: [],
+          trackers: [],
+          furniture: [
+            {
+              id: "car",
+              type: "car",
+              x: 0,
+              y: 0,
+              w: 90,
+              h: 180,
+              entity: "sensor.car_battery",
+              visibility: [
+                { condition: "state", entity: "device_tracker.car", state: "home" },
+                {
+                  condition: "and",
+                  conditions: [
+                    { condition: "numeric_state", entity: "sensor.fuel", above: 10 },
+                    { condition: "state", entity: "binary_sensor.garage", state: "closed" },
+                  ],
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    } as unknown as FloorplanCardConfig);
+    expect(ids.has("sensor.car_battery")).toBe(true);
+    expect(ids.has("device_tracker.car")).toBe(true);
+    expect(ids.has("sensor.fuel")).toBe(true);
+    expect(ids.has("binary_sensor.garage")).toBe(true);
+  });
+});
+
+describe("item label color (itemLabelColor)", () => {
+  it("returns the state color by default when disableLabelColor is false or omitted", () => {
+    expect(itemLabelColor({ disableLabelColor: false }, "#ff0000")).toBe("#ff0000");
+    expect(itemLabelColor({}, "#ff0000")).toBe("#ff0000");
+  });
+
+  it("returns undefined when disableLabelColor is true and custom color is off", () => {
+    expect(itemLabelColor({ disableLabelColor: true, useCustomLabelColor: false }, "#ff0000")).toBe(undefined);
+    expect(itemLabelColor({ disableLabelColor: true }, "#ff0000")).toBe(undefined);
+  });
+
+  it("returns the custom color when both toggles are true", () => {
+    expect(itemLabelColor({ disableLabelColor: true, useCustomLabelColor: true, labelCustomColor: "#00ff00" }, "#ff0000")).toBe("#00ff00");
+  });
+});
+describe("floorSwitcherAnchor — where the floor switcher sits (issue #281)", () => {
+  it("reads a position", () => {
+    expect(floorSwitcherAnchor({ floorSwitcher: { x: 60, y: 100 } })).toEqual({ x: 60, y: 100 });
+  });
+
+  it("says nothing when none is set, which is the corner it always used", () => {
+    expect(floorSwitcherAnchor({})).toBeUndefined();
+    expect(floorSwitcherAnchor({ floorSwitcher: undefined })).toBeUndefined();
+  });
+
+  it("refuses half a point rather than implying the other half", () => {
+    // `{ x: 100 }` is not a position. Reading the missing half as 0 would drop
+    // the switcher in the top-left corner with nothing on screen saying why.
+    expect(floorSwitcherAnchor({ floorSwitcher: { x: 100 } as never })).toBeUndefined();
+    expect(floorSwitcherAnchor({ floorSwitcher: { y: 100 } as never })).toBeUndefined();
+  });
+
+  it("refuses anything that is not a pair of real numbers", () => {
+    expect(floorSwitcherAnchor({ floorSwitcher: { x: NaN, y: 10 } })).toBeUndefined();
+    expect(floorSwitcherAnchor({ floorSwitcher: { x: 10, y: Infinity } })).toBeUndefined();
+    expect(floorSwitcherAnchor({ floorSwitcher: "top-right" as never })).toBeUndefined();
+    expect(floorSwitcherAnchor({ floorSwitcher: null as never })).toBeUndefined();
+  });
+
+  it("takes a numeric string, since YAML hands those over freely", () => {
+    expect(floorSwitcherAnchor({ floorSwitcher: { x: "60", y: "100" } as never })).toEqual({
+      x: 60,
+      y: 100,
+    });
+  });
+
+  it("keeps a point outside the canvas instead of clamping it", () => {
+    // A plan whose walls stop short of the canvas has real empty margin to
+    // park the switcher in, and clamping would drag it back onto the drawing.
+    expect(floorSwitcherAnchor({ floorSwitcher: { x: -40, y: 900 } })).toEqual({ x: -40, y: 900 });
+  });
+});
+
+describe("furnitureActionForGesture — a piece can do more than change floor (issue #284)", () => {
+  // "I would like the option to select either a floor or the tap actions like
+  // we have for areas."
+  const piece = (over: Partial<Furniture> = {}) =>
+    ({ id: "f1", type: "table", x: 0, y: 0, w: 40, h: 20, ...over }) as Furniture;
+
+  it("says nothing when no gesture is configured", () => {
+    // Which is what keeps every plan drawn before this unchanged: the caller
+    // reads `undefined` as "do whatever you did before".
+    for (const g of ["tap", "hold", "double_tap"] as const) {
+      expect(furnitureActionForGesture(piece(), g)).toBeUndefined();
+    }
+  });
+
+  it("returns the configured action for its own gesture and no other", () => {
+    const f = piece({ hold_action: { action: "more-info" } });
+    expect(furnitureActionForGesture(f, "hold")?.config).toEqual({ action: "more-info" });
+    expect(furnitureActionForGesture(f, "tap")).toBeUndefined();
+    expect(furnitureActionForGesture(f, "double_tap")).toBeUndefined();
+  });
+
+  it("falls back to the piece's own entity when the action names none", () => {
+    // Binding a cabinet's contact sensor once should be enough for more-info
+    // to know what to show.
+    const f = piece({ entity: "binary_sensor.cabinet", tap_action: { action: "more-info" } });
+    expect(furnitureActionForGesture(f, "tap")?.entity).toBe("binary_sensor.cabinet");
+  });
+
+  it("lets the action name its own target instead", () => {
+    const f = piece({
+      entity: "binary_sensor.cabinet",
+      tap_action: { action: "toggle", entity: "light.shelf" } as never,
+    });
+    expect(furnitureActionForGesture(f, "tap")?.entity).toBe("light.shelf");
+  });
+
+  it("is undefined-entity when neither names one, which is fine for navigate", () => {
+    const f = piece({ tap_action: { action: "navigate", navigation_path: "/lovelace/1" } as never });
+    expect(furnitureActionForGesture(f, "tap")?.entity).toBeUndefined();
+    expect(furnitureActionForGesture(f, "tap")?.config).toEqual({
+      action: "navigate",
+      navigation_path: "/lovelace/1",
+    });
+  });
+
+  it("reads `none` as a configured action, not as absence", () => {
+    // The difference matters on a staircase: `none` is how you say "stop
+    // changing floor on tap", and treating it as unset would keep the change.
+    const f = piece({ goToFloor: "up", tap_action: { action: "none" } });
+    expect(furnitureActionForGesture(f, "tap")?.config).toEqual({ action: "none" });
+  });
+
+  it("names a piece for anyone who cannot see it", () => {
+    // A piece that answers gestures is a button, and the drawing contributes
+    // paths and nothing else — so this is the only thing standing between an
+    // action-only piece and an unnamed button.
+    const hass = {
+      states: {
+        "light.shelf": { state: "on", attributes: { friendly_name: "Shelf light" } },
+        "light.lamp": { state: "on", attributes: { friendly_name: "Reading lamp" } },
+      },
+    } as unknown as Parameters<typeof furnitureAccessibleName>[1];
+    expect(furnitureAccessibleName(piece({ entity: "light.shelf" }), hass)).toBe("Shelf light");
+    // An entity nothing has a friendly name for still beats the symbol id.
+    expect(furnitureAccessibleName(piece({ entity: "light.spare" }), hass)).toBe("light.spare");
+    // No entity at all: what it is drawn as, by the name its own definition
+    // carries — which beats anything unpicking the id could produce, since the
+    // ids are written for configs rather than for reading aloud.
+    expect(furnitureAccessibleName({ type: "roundTable" }, hass)).toBe("round table");
+    expect(furnitureAccessibleName({ type: "fishTank" }, hass)).toBe("fish tank");
+    expect(furnitureAccessibleName({ type: "cornerShowerCurved" }, hass)).toBe(
+      "curved corner shower",
+    );
+    // A symbol this install does not have: the id, said as close to English as
+    // an id gets. camelCase split at the hump, because `fishTank` read out
+    // verbatim is not a name.
+    expect(furnitureAccessibleName({ type: "coffee-table" }, hass)).toBe("coffee table");
+    expect(furnitureAccessibleName({ type: "double_bed" }, hass)).toBe("double bed");
+    expect(furnitureAccessibleName({ type: "wineRackTall" }, hass)).toBe("wine rack tall");
+    // And never the empty string, which would leave the button unnamed again.
+    expect(furnitureAccessibleName({ type: "" }, hass)).toBe("Furniture");
+    expect(furnitureAccessibleName({ type: "sofa" }, undefined)).toBe("sofa");
+    // A config's own symbol brings its own name with it.
+    expect(
+      furnitureAccessibleName({ type: "myDesk" }, hass, {
+        myDesk: { id: "myDesk", name: "standing desk" },
+      } as unknown as Parameters<typeof furnitureAccessibleName>[2]),
+    ).toBe("standing desk");
+  });
+
+  it("names the entity the gesture will act on, not the one the piece carries", () => {
+    const hass = {
+      states: {
+        "light.shelf": { state: "on", attributes: { friendly_name: "Shelf light" } },
+        "light.lamp": { state: "on", attributes: { friendly_name: "Reading lamp" } },
+      },
+    } as unknown as Parameters<typeof furnitureAccessibleName>[1];
+
+    // An action names its own target, and that is what the button does — so a
+    // plain box whose tap opens the light on it is the light, not the box.
+    expect(
+      furnitureAccessibleName(
+        piece({ type: "table", tap_action: { action: "more-info", entity: "light.shelf" } }),
+        hass,
+      ),
+    ).toBe("Shelf light");
+
+    // The action wins over the piece's own entity, because the action is what
+    // the gesture reaches.
+    expect(
+      furnitureAccessibleName(
+        piece({ entity: "light.lamp", tap_action: { action: "more-info", entity: "light.shelf" } }),
+        hass,
+      ),
+    ).toBe("Shelf light");
+
+    // An action with no entity of its own falls back to the piece's, exactly as
+    // furnitureActionForGesture resolves it.
+    expect(
+      furnitureAccessibleName(piece({ entity: "light.lamp", tap_action: { action: "toggle" } }), hass),
+    ).toBe("Reading lamp");
+
+    // Gestures disagreeing: tap first, then hold, then double-tap.
+    expect(
+      furnitureAccessibleName(
+        piece({
+          hold_action: { action: "more-info", entity: "light.lamp" },
+          tap_action: { action: "more-info", entity: "light.shelf" },
+        }),
+        hass,
+      ),
+    ).toBe("Shelf light");
+    expect(
+      furnitureAccessibleName(
+        piece({
+          hold_action: { action: "more-info", entity: "light.lamp" },
+          double_tap_action: { action: "more-info", entity: "light.shelf" },
+        }),
+        hass,
+      ),
+    ).toBe("Reading lamp");
+
+    // An unusable gesture cannot win. A `more-info` with nothing to show is
+    // configured and non-`none`, but it will not run — so the working hold
+    // behind it is what the button is named after.
+    expect(
+      furnitureAccessibleName(
+        piece({
+          type: "table",
+          tap_action: { action: "more-info" },
+          hold_action: { action: "more-info", entity: "light.lamp" },
+        }),
+        hass,
+      ),
+    ).toBe("Reading lamp");
+
+    // `navigate` runs, but it acts on a path rather than on an entity, so it
+    // supplies no name and the piece's own binding answers instead.
+    expect(
+      furnitureAccessibleName(
+        piece({
+          entity: "light.lamp",
+          tap_action: { action: "navigate", navigation_path: "/lovelace/0" },
+        }),
+        hass,
+      ),
+    ).toBe("Reading lamp");
+    // …and with nothing bound, the symbol.
+    expect(
+      furnitureAccessibleName(
+        piece({ type: "coffee-table", tap_action: { action: "navigate", navigation_path: "/x" } }),
+        hass,
+      ),
+    ).toBe("coffee table");
+
+    // A `none` names nothing: it is configured, but the button never acts on it.
+    expect(
+      furnitureAccessibleName(
+        piece({
+          type: "table",
+          tap_action: { action: "none", entity: "light.shelf" } as never,
+          hold_action: { action: "more-info", entity: "light.lamp" },
+        }),
+        hass,
+      ),
+    ).toBe("Reading lamp");
+  });
+
+  it("matches areaActionForGesture, which is the shape it was asked to copy", () => {
+    const shared = {
+      entity: "sensor.a",
+      tap_action: { action: "more-info" as const },
+      hold_action: { action: "toggle" as const },
+    };
+    for (const g of ["tap", "hold", "double_tap"] as const) {
+      expect(furnitureActionForGesture(piece(shared), g)).toEqual(
+        areaActionForGesture({ ...shared }, g),
+      );
+    }
+  });
+});
+
+describe("rotatePlanAngle — a bearing turns with the plan (issue #280)", () => {
+  // "Ripple direction stays in editing reference": the overlay is HTML and is
+  // never transformed as a whole, so a direction set in the editor kept
+  // pointing the same way on screen while the plan turned underneath it.
+  it("adds the rotation, so plan-up becomes screen-right at 90°", () => {
+    expect(rotatePlanAngle(0, 0)).toBe(0);
+    expect(rotatePlanAngle(0, 90)).toBe(90);
+    expect(rotatePlanAngle(0, 180)).toBe(180);
+    expect(rotatePlanAngle(0, 270)).toBe(270);
+  });
+
+  it("agrees with rotatePlanPoint about which way the plan turns", () => {
+    // The two must not disagree: the point mapping puts a device somewhere and
+    // this points its cone. Plan-up is (0,-1) in screen axes; at 90° the point
+    // mapping sends it to (1,0) — screen-right — which is a bearing of 90.
+    const W = 400;
+    const H = 200;
+    const centre = { x: W / 2, y: H / 2 };
+    const above = { x: W / 2, y: H / 2 - 50 }; // 50 units toward plan-north
+    for (const rot of [0, 90, 180, 270] as const) {
+      const c = rotatePlanPoint(centre.x, centre.y, W, H, rot);
+      const a = rotatePlanPoint(above.x, above.y, W, H, rot);
+      // Bearing of the mapped offset, clockwise from screen-up.
+      const bearing = ((Math.atan2(a.x - c.x, c.y - a.y) * 180) / Math.PI + 360) % 360;
+      expect(Math.round(bearing), `rot=${rot}`).toBe(rotatePlanAngle(0, rot));
+    }
+  });
+
+  it("carries whatever bearing was stored, not just the default", () => {
+    expect(rotatePlanAngle(45, 90)).toBe(135);
+    expect(rotatePlanAngle(200, 270)).toBe(110);
+  });
+
+  it("normalises into 0..360 so the value can go straight into CSS", () => {
+    expect(rotatePlanAngle(350, 90)).toBe(80);
+    expect(rotatePlanAngle(-90, 0)).toBe(270);
+    expect(rotatePlanAngle(720, 90)).toBe(90);
+  });
+
+  it("treats an unusable angle as 0 rather than poisoning the rotation", () => {
+    // cssNumber's job: a config carrying a string or NaN must not turn the
+    // whole expression into NaN and take the mask with it.
+    expect(rotatePlanAngle(NaN, 90)).toBe(90);
+    expect(rotatePlanAngle("nonsense" as unknown as number, 180)).toBe(180);
+  });
+
+  it("is the identity on an unrotated plan, which is every plan by default", () => {
+    for (const a of [0, 45, 180, 359]) expect(rotatePlanAngle(a, 0)).toBe(a);
+  });
+});
+
+describe("floorSwitcherAnchor — what Number() would have let through (issue #281 review)", () => {
+  // `Number()` answers 0 for all of these, so coercing before checking the
+  // type accepted them and parked the switcher on the left edge — while the
+  // function's own contract said both halves had to be real numbers.
+  it("refuses a key written with no value, which YAML reads as null", () => {
+    expect(floorSwitcherAnchor({ floorSwitcher: { x: null, y: 100 } as never })).toBeUndefined();
+    expect(floorSwitcherAnchor({ floorSwitcher: { x: 100, y: null } as never })).toBeUndefined();
+  });
+
+  it("refuses a blank string", () => {
+    expect(floorSwitcherAnchor({ floorSwitcher: { x: "", y: 100 } as never })).toBeUndefined();
+    expect(floorSwitcherAnchor({ floorSwitcher: { x: "   ", y: 100 } as never })).toBeUndefined();
+  });
+
+  it("refuses values that are not numbers at all", () => {
+    expect(floorSwitcherAnchor({ floorSwitcher: { x: false, y: 100 } as never })).toBeUndefined();
+    expect(floorSwitcherAnchor({ floorSwitcher: { x: [], y: 100 } as never })).toBeUndefined();
+    expect(floorSwitcherAnchor({ floorSwitcher: { x: {}, y: 100 } as never })).toBeUndefined();
+    expect(floorSwitcherAnchor({ floorSwitcher: { x: "left", y: 100 } as never })).toBeUndefined();
+  });
+
+  it("still takes 0, which is a real coordinate", () => {
+    // The point of checking the type rather than the value: the top-left
+    // corner of the canvas is a legitimate place to put it.
+    expect(floorSwitcherAnchor({ floorSwitcher: { x: 0, y: 0 } })).toEqual({ x: 0, y: 0 });
+    expect(floorSwitcherAnchor({ floorSwitcher: { x: "0", y: "0" } as never })).toEqual({ x: 0, y: 0 });
+  });
+});
+
+describe("railings (issue #182)", () => {
+  const wall = (id: string, x1: number, y1: number, x2: number, y2: number): Wall => ({
+    id,
+    x1,
+    y1,
+    x2,
+    y2,
+  });
+  const railing = (id: string, x1: number, y1: number, x2: number, y2: number): Wall => ({
+    ...wall(id, x1, y1, x2, y2),
+    kind: "railing",
+  });
+
+  it("is a railing only when it says so", () => {
+    expect(isRailing(wall("w", 0, 0, 1, 0))).toBe(false);
+    expect(isRailing({ kind: "wall" })).toBe(false);
+    expect(isRailing({ kind: "railing" })).toBe(true);
+  });
+
+  it("drops railings from the walls that block, keeping array identity for the caches", () => {
+    const plain = [wall("a", 0, 0, 100, 0), wall("b", 100, 0, 100, 100)];
+    // No railing: the very same array, so deadSpacesCached still hits.
+    expect(wallsThatBlock(plain)).toBe(plain);
+    const mixed = [...plain, railing("r", 0, 100, 100, 100)];
+    const solid = wallsThatBlock(mixed);
+    expect(solid.map((w) => w.id)).toEqual(["a", "b"]);
+    // Same input, same output — not a fresh array on every state change.
+    expect(wallsThatBlock(mixed)).toBe(solid);
+  });
+
+  it("lets the sun reach a balcony door over the railing in front of it", () => {
+    // House wall along y=0 with a door in it; the balcony's railing runs 120
+    // units out, between the door and a sun shining straight in from +y.
+    const facade = wall("f", 0, 0, 400, 0);
+    const rail = railing("r", 100, 120, 300, 120);
+    const door = { x: 200, y: 0 };
+    const towardHouse = { x: 0, y: -1 };
+    // As a full-height wall it stands between the door and the sky.
+    expect(sunReachesOpening(door, [facade, { ...rail, kind: undefined }], towardHouse)).toBe(false);
+    expect(sunReachesOpening(door, wallsThatBlock([facade, rail]), towardHouse)).toBe(true);
+  });
+
+  it("does not clip a lamp's pool", () => {
+    const rail = railing("r", 0, 150, 400, 150);
+    expect(glowReach(200, 100, 200, [{ ...rail, kind: undefined }])).toBeDefined();
+    expect(glowReach(200, 100, 200, wallsThatBlock([rail]))).toBeUndefined();
+  });
+
+  it("seals off no dead space", () => {
+    // A balcony with no door onto it: three railings against the façade.
+    const walls = [
+      wall("f", 0, 0, 200, 0),
+      railing("r1", 200, 0, 200, 100),
+      railing("r2", 200, 100, 0, 100),
+      railing("r3", 0, 100, 0, 0),
+    ];
+    const asWalls = walls.map((w) => ({ ...w, kind: undefined }));
+    expect(deadSpaces(asWalls, [])).toHaveLength(1);
+    expect(deadSpaces(wallsThatBlock(walls), [])).toHaveLength(0);
+  });
+
+  it("draws an explicit thickness thinner, and leaves the skin's weight to CSS", () => {
+    expect(wallStrokeStyle(undefined, "railing")).toBe("");
+    expect(wallStrokeStyle(5, "railing")).toBe(`stroke-width:${5 * RAILING_WEIGHT};`);
+    expect(wallStrokeStyle(5, "wall")).toBe("stroke-width:5;");
+  });
+});
+
+describe("minimum overlay width", () => {
+  it("accepts numeric widths and caps them at the editor maximum", () => {
+    expect(normalizeOverlayMinWidth(800)).toBe(800);
+    expect(normalizeOverlayMinWidth("800")).toBe(800);
+    expect(normalizeOverlayMinWidth(8000)).toBe(4000);
+  });
+  it.each([undefined, null, false, true, {}, [], "", "wide", 0, -1, Infinity, NaN])(
+    "ignores invalid or disabled value %s", (value) => {
+      expect(normalizeOverlayMinWidth(value)).toBeUndefined();
+    }
+  );
+});
+
+describe("device room compatibility", () => {
+  const room = { id: "room", name: "Living", points: [
+    { x: 0, y: 0 }, { x: 50, y: 0 }, { x: 50, y: 50 }, { x: 0, y: 50 },
+  ] } as Area;
+  const device = { showOnlyWhenZoomed: true, x: 999, y: 999 };
+  it.each(["room", "Living"])("resolves the new room reference %s", planArea => {
+    expect(itemHiddenUntilZoomed({ ...device, planArea }, room)).toBe(false);
+  });
+  it("prefers planArea and falls back to the legacy area key", () => {
+    expect(itemHiddenUntilZoomed({ ...device, planArea: "other", area: "room" }, room)).toBe(true);
+    expect(itemHiddenUntilZoomed({ ...device, area: "room" }, room)).toBe(false);
+  });
+  it("falls back to geometry when the explicit reference is empty", () => {
+    const empty = { ...device, planArea: "", area: "other" };
+    expect(itemHiddenUntilZoomed({ ...empty, x: 25, y: 25 }, room)).toBe(false);
+    expect(itemHiddenUntilZoomed({ ...empty, area: "room" }, room)).toBe(true);
   });
 });

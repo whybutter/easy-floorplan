@@ -1,0 +1,132 @@
+import { describe, expect, it, vi } from "vitest";
+import { loadSourceDashboard, findSourceCard, loadFloorplanSource, composeFloorplanSource } from "./floorplan-source";
+import type { FloorplanCardConfig, HomeAssistant } from "./types";
+import type { AreaFloorplanCardConfig } from "./area-types";
+const base: FloorplanCardConfig = {type:'custom:easy-floorplan-card',width:1000,height:600,view:'2d',showViewControls:true,
+ floors:[{id:'ground',name:'Ground',walls:[],items:[]},{id:'up',name:'Upstairs',walls:[],items:[]}] as unknown as FloorplanCardConfig['floors']};
+const local: AreaFloorplanCardConfig = {type:'custom:easy-floorplan-area-card',source:{dashboard:'home',view:'house'},view:'3d',showViewControls:false};
+describe('shared whole floorplans', () => {
+ it('finds original cards in stacks, conditional cards and sections', () => {
+  const dashboard={views:[{path:'house',sections:[{cards:[{type:'vertical-stack',cards:[{type:'conditional',card:base}]}]}]}]};
+  expect(findSourceCard(dashboard,local.source)).toBe(base);
+  expect(findSourceCard({views:[{cards:[base]}]},{view:'0'})).toBe(base);
+  expect(findSourceCard({views:[{path:'',cards:[base]}]},{view:'0'})).toBe(base);
+ });
+ it('requires an index for ambiguous views and rejects invalid choices', () => {
+  const d={views:[{path:'house',cards:[base,base]}]};
+  expect(()=>findSourceCard(d,local.source)).toThrow('several');
+  expect(()=>findSourceCard(d,{...local.source,card_index:null} as any)).toThrow('several');
+  expect(findSourceCard(d,{...local.source,card_index:1})).toBe(base);
+  for(const card_index of [-1,0.5,2]) expect(()=>findSourceCard(d,{...local.source,card_index})).toThrow('not found');
+  expect(()=>findSourceCard(d,{view:'missing'})).toThrow('view not found');
+  expect(()=>findSourceCard({views:[{path:'house',cards:[local]}]},local.source)).toThrow('not found');
+ });
+ it('inherits all floors and overrides false values without mutating either input', () => {
+  const result=composeFloorplanSource(base,local);
+  expect(result).toMatchObject({type:base.type,width:1000,height:600,view:'3d',showViewControls:false});
+  expect(result.floors?.map(f => f.id)).toEqual(["ground", "up"]);
+  expect(result.source).toBeUndefined();
+  result.floors![0].name='Changed';
+  expect(base.floors![0].name).toBe('Ground');
+  expect(local.source.view).toBe('house');
+ });
+ it('rejects local geometry instead of silently replacing the shared drawing', () => {
+  expect(()=>composeFloorplanSource(base,{...local,walls:[]})).toThrow('Local walls');
+ });
+ it('reads the selected dashboard and supports the default dashboard', async () => {
+  const callWS=vi.fn().mockResolvedValue({views:[{path:'house',cards:[base]}]});
+  const hass={callWS} as unknown as HomeAssistant;
+  expect(await loadFloorplanSource(hass,local)).toMatchObject({view:'3d'});
+  expect(callWS).toHaveBeenLastCalledWith({type:'lovelace/config',url_path:'home'});
+  await loadFloorplanSource(hass,{...local,source:{view:'house'}});
+  expect(callWS).toHaveBeenLastCalledWith({type:'lovelace/config',url_path:null});
+ });
+ it('reports unsupported source keys and source read errors', async () => {
+  const callWS=vi.fn().mockRejectedValue(new Error('Not authorized'));
+  const hass={callWS} as unknown as HomeAssistant;
+  await expect(loadFloorplanSource(hass,{...local,source:{...local.source,unsupported_key:'room'} as any})).rejects.toThrow('not supported');
+  expect(callWS).not.toHaveBeenCalled();
+  await expect(loadFloorplanSource(hass,local)).rejects.toThrow('Not authorized');
+ });
+});
+
+describe("concurrent dashboard reads", () => {
+  it("shares choices, editor and preview reads but refreshes on reopen", async () => {
+    const callWS = vi.fn().mockResolvedValue({ views: [{ path: "house", cards: [base] }] });
+    const hass = { connection: {}, callWS } as unknown as HomeAssistant;
+    await Promise.all([
+      loadSourceDashboard(hass, "home"),
+      loadFloorplanSource(hass, local),
+      loadFloorplanSource({ ...hass }, local),
+    ]);
+    expect(callWS).toHaveBeenCalledTimes(1);
+    await loadSourceDashboard(hass, "home");
+    expect(callWS).toHaveBeenCalledTimes(2);
+  });
+
+  it("isolates connections and paths and allows retries after failure", async () => {
+    const callWS = vi.fn().mockRejectedValueOnce({ message: "Permission denied" }).mockResolvedValue({});
+    const hass = { connection: {}, callWS } as unknown as HomeAssistant;
+    const results = await Promise.allSettled([
+      loadSourceDashboard(hass, "home"), loadSourceDashboard(hass, "home"),
+      loadSourceDashboard(hass, "other"),
+      loadSourceDashboard({ connection: {}, callWS } as unknown as HomeAssistant, "home"),
+    ]);
+    expect(results.map(r => r.status)).toEqual(["rejected", "rejected", "fulfilled", "fulfilled"]);
+    expect(callWS).toHaveBeenCalledTimes(3);
+    await loadSourceDashboard(hass, "home");
+    expect(callWS).toHaveBeenCalledTimes(4);
+  });
+});
+
+describe("source connection recovery", () => {
+  it("shares delayed retries and succeeds on the third attempt", async () => {
+    vi.useFakeTimers();
+    try {
+      const callWS = vi.fn().mockRejectedValueOnce({ message: "Connection lost" })
+        .mockRejectedValueOnce(new Error("Connection lost")).mockResolvedValue({ views: [] });
+      const hass = { callWS } as unknown as HomeAssistant;
+      const first = loadSourceDashboard(hass);
+      await vi.advanceTimersByTimeAsync(499);
+      expect(callWS).toHaveBeenCalledTimes(1);
+      const second = loadSourceDashboard(hass);
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(callWS).toHaveBeenCalledTimes(2);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(await Promise.all([first, second])).toEqual([{ views: [] }, { views: [] }]);
+      expect(callWS).toHaveBeenCalledTimes(3);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it("surfaces the error after two retries and allows a manual reload", async () => {
+    vi.useFakeTimers();
+    try {
+      const error = { code: "connection_lost", message: "Connection lost" };
+      const callWS = vi.fn().mockRejectedValue(error);
+      const hass = { callWS } as unknown as HomeAssistant;
+      const failed = expect(loadSourceDashboard(hass)).rejects.toBe(error);
+      await vi.runAllTimersAsync();
+      await failed;
+      expect(callWS).toHaveBeenCalledTimes(3);
+      callWS.mockResolvedValue({});
+      await expect(loadSourceDashboard(hass)).resolves.toEqual({});
+    } finally { vi.useRealTimers(); }
+  });
+});
+
+it("shares the replacement read after a save even when the previous read finishes", async () => {
+  let finish!: (value: unknown) => void;
+  const callWS = vi.fn().mockResolvedValueOnce({ views: [] })
+    .mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+  const hass = { callWS } as unknown as HomeAssistant;
+  const event = {};
+  const old = loadSourceDashboard(hass, "home");
+  const fresh = loadSourceDashboard(hass, "home", event);
+  await old;
+  const otherCard = loadSourceDashboard(hass, "home", event);
+  const editor = loadSourceDashboard(hass, "home");
+  expect(callWS).toHaveBeenCalledTimes(2);
+  const result = { views: [{ path: "house" }] };
+  finish(result);
+  expect(await Promise.all([fresh, otherCard, editor])).toEqual([result, result, result]);
+});

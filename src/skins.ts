@@ -60,6 +60,12 @@ export interface Skin {
   description: string;
   /** Token overrides. Empty for the default skin, which is the absence of a skin. */
   vars: Partial<Record<SkinToken, string>>;
+  /**
+   * Set on a skin whose paper is always dark (or always light), whatever Home
+   * Assistant's own mode — so `roomTints` draws the side of each tint that
+   * reads on it. Unset follows Home Assistant. See `src/room-tints.ts`.
+   */
+  scheme?: "light" | "dark";
 }
 
 export const DEFAULT_SKIN = "default";
@@ -86,6 +92,7 @@ export const SKINS: readonly Skin[] = [
     id: "odnetnin",
     label: "Odnetnin",
     description: "Playful and chunky — thick outlines on warm paper",
+    scheme: "light",
     vars: {
       "--fp-skin-bg": "#fffdf7",
       "--fp-skin-card-bg": "#fffdf7",
@@ -115,6 +122,7 @@ export const SKINS: readonly Skin[] = [
     id: "pastel",
     label: "Pastel",
     description: "Soft and low-contrast — muted mauve on blush",
+    scheme: "light",
     vars: {
       "--fp-skin-bg": "#fdf7f9",
       "--fp-skin-card-bg": "#fdf7f9",
@@ -139,6 +147,7 @@ export const SKINS: readonly Skin[] = [
     id: "tron",
     label: "Tron",
     description: "Neon lines on near-black — thin walls that glow",
+    scheme: "dark",
     vars: {
       "--fp-skin-bg": "#05080c",
       "--fp-skin-card-bg": "#05080c",
@@ -176,6 +185,8 @@ export const SKIN_PAPER = "var(--fp-skin-bg, var(--card-background-color, #fff))
 export const SKIN_WALL = "var(--fp-skin-wall, var(--primary-text-color))";
 export const SKIN_TEXT = "var(--fp-skin-text, var(--primary-text-color))";
 export const SKIN_ACCENT = "var(--fp-skin-accent, var(--primary-color, #03a9f4))";
+export const SKIN_ACTIVE = "var(--fp-skin-active, var(--state-light-active-color, var(--state-active-color, #fdd835)))";
+export const SKIN_INACTIVE = "var(--fp-skin-badge-bg, var(--card-background-color, #fff))";
 
 /** The skin with this id, or `undefined` — including for the default. */
 export function findSkin(id: unknown): Skin | undefined {

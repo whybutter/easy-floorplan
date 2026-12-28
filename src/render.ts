@@ -1,3 +1,5 @@
+import { windowPanes, paneOpening } from "./window-panes";
+import { rotationBasis } from "./rotation";
 import { svg, html, nothing, type SVGTemplateResult, type TemplateResult } from "lit";
 import {
   BUILTIN_SYMBOLS,
@@ -5,6 +7,7 @@ import {
   findSymbol,
   renderSymbolParts,
   type SymbolCatalog,
+  type SymbolPart,
 } from "./symbols";
 import type {
   FloorplanCardConfig,
@@ -16,7 +19,9 @@ import type {
   IconAnimation,
   StateColorRule,
   BadgeContent,
+  BadgeDecimals,
   BadgeEntity,
+  BadgeFill,
   ItemReading,
   LabelPosition,
   PressEffect,
@@ -26,17 +31,25 @@ import type {
   Area,
   AreaPoint,
   Wall,
+  WallKind,
   RenderHass,
   HassEntity,
   FloorItem,
+  FloorText,
   OverlayScale,
   ActionConfig,
+  OutdoorZoneKind,
+  StripSide,
 } from "./types";
 import {
+  floorPanels,
   FURNITURE_COLOR,
   DEFAULT_TRACKER_DOT_SIZE,
   DEFAULT_RIPPLE_SIZE,
   DEFAULT_AREA_OPACITY,
+  MAX_AREA_ZOOM_FIT,
+  MAX_AREA_ZOOM,
+  DEFAULT_ZOOMED_OVERLAY_SCALE,
   DEFAULT_AREA_LABEL_SIZE,
   DEFAULT_AREA_BORDER_WIDTH,
   SUN_ELEVATION_NIGHT,
@@ -44,6 +57,8 @@ import {
   DEFAULT_SUN_MIN,
   DEFAULT_SUN_MAX,
   DEFAULT_GLOW_RADIUS,
+  MIN_STRIP_LENGTH,
+  MIN_SPOT_WIDTH,
   DEFAULT_GLOW_COLOR,
   DEFAULT_ITEM_SIZE,
   GLOW_MIN_OPACITY,
@@ -55,15 +70,39 @@ import {
   FURNITURE_GLOW_TRANSMISSION,
   getFloors,
   trackerAxisFraction,
+  DEFAULT_RIPPLE_DIRECTION,
+  DEFAULT_RIPPLE_WIDTH,
+  DEFAULT_WIDTH,
+  DEFAULT_HEIGHT,
+  itemFollow,
 } from "./types";
 import { cssColor, cssColorOr, cssNumber, cssIdent, cssEntityId, cssIcon } from "./css-safe";
-import { hasAction } from "./actions";
+import { actionTargetEntity, hasAction } from "./actions";
 import { SKIN_ACCENT, SKIN_PAPER, SKIN_WALL, MAX_SKIN_WALL_WIDTH } from "./skins";
 // The same tolerance #141 uses to decide an opening sits on a wall, so "this
 // door is in this wall" means one thing across the card.
-import { OPENING_ON_WALL_EPS } from "./dead-space";
+import { OPENING_ON_WALL_EPS, distToSegment } from "./dead-space";
+import { projectPlanPoint, projectedCanvasSize, type DisplayFrame } from "./projection";
+// Defined beside the type union it reads rather than here with the rest of the
+// opening helpers, because `dead-space` needs it too and this module already
+// imports from there — the same trade `pointInPolygon` made in the other
+// direction. Re-exported so it reads as one of these helpers at every call
+// site, which is what it is.
+import { openingIsPassage, openingIsSkylight } from "./types";
+import { isSensorOutage } from "./types";
+import { moonIllumination, moonPosition } from "./moon";
+import { collectConditionEntities } from "./furniture-visibility";
+export { openingIsPassage, openingIsSkylight };
 
 export const WALL_THICKNESS = 8;
+
+/**
+ * The narrowest an operable sash may be drawn, as a fraction of its opening
+ * (issue #218). Not zero: a sash of no width is a fixed pane, which
+ * `motion: "fixed"` says outright, and one drawn at a hair's width would read
+ * as a rendering fault rather than as a choice.
+ */
+export const MIN_SASH_SPAN = 0.05;
 
 /** Shown in place of a reading when an entity is unset or absent from `hass`. */
 const NO_STATE = "—";
@@ -100,10 +139,46 @@ export function hassRenderInputsChanged(
   watchedEntities: Iterable<string>,
 ): boolean {
   if (prev.formatEntityState !== next.formatEntityState) return true;
+  // Both formatters, because a plan can be built entirely out of attribute
+  // readings and would otherwise be watching a function it never calls.
+  if (prev.formatEntityAttributeValue !== next.formatEntityAttributeValue) return true;
+  // And the name formatter: a device renamed in the registry renames every
+  // unnamed item on the plan, with no state of theirs having to change.
+  if (prev.formatEntityName !== next.formatEntityName) return true;
+  // Dark mode picks the light or dark side of every room tint, and HA flips it
+  // on a live card (an auto theme at sunset) without any entity changing.
+  if (prev.themes?.darkMode !== next.themes?.darkMode) return true;
   for (const id of watchedEntities) {
     if (prev.states[id] !== next.states[id]) return true;
   }
   return false;
+}
+
+/**
+ * Entities that appear in an accessible name but never in the drawing.
+ *
+ * A furniture action can name its own target, and `furnitureAccessibleName`
+ * reads that entity's friendly name to label the button. Nothing about it is
+ * drawn, so it has no business in `collectWatchedEntities`: that set is what
+ * `buildRenderHass` exposes, and a replay would start fetching history for an
+ * entity the plan never shows. But a card that never re-renders when it
+ * changes would go on announcing the name it first saw — or the raw entity id
+ * it fell back to while the entity did not exist yet.
+ *
+ * So: watched for the purpose of *updating*, absent from what gets *drawn*.
+ */
+export function collectNamedEntities(c: FloorplanCardConfig): Set<string> {
+  const ids = new Set<string>();
+  for (const f of getFloors(c)) {
+    for (const piece of f.furniture ?? []) {
+      for (const g of ["tap", "hold", "double_tap"] as const) {
+        const p = furnitureActionForGesture(piece, g);
+        const id = p && actionTargetEntity({ entity: p.entity }, p.config);
+        if (id) ids.add(id);
+      }
+    }
+  }
+  return ids;
 }
 
 /** Every entity id whose state can change what a plan draws (all floors). */
@@ -118,14 +193,27 @@ export function collectWatchedEntities(c: FloorplanCardConfig): Set<string> {
   // attribute moves, so identity comparison in hassRenderInputsChanged
   // catches it.
   //
-  // Sun dimming (#113) reads the elevation. Sunlight reads both halves — the
-  // azimuth for the direction, the elevation for whether there is any light —
-  // but only while it follows the real sun: a pinned sunBearing reads neither
-  // (see sunBearingOf and sunlightStrengthOf), so it needs no subscription.
-  if (c.sunDimming || (c.sunlight && !sunIsPinned(c))) ids.add("sun.sun");
+  // Sun dimming (#113) and ambient daylight read the elevation. Sunlight reads
+  // both halves — the azimuth for the direction, the elevation for whether
+  // there is any light — but only while it follows the real sun: a pinned
+  // sunBearing reads neither (see sunBearingOf and sunlightStrengthOf), so it
+  // needs no subscription.
+  if (c.sunDimming || c.ambientDaylight || (c.sunlight && !sunIsPinned(c))) ids.add("sun.sun");
+  // The clouds over that sun (issue #201), for the layers that read them.
+  const cloud = cloudCoverEntityOf(c);
+  if (cloud) ids.add(cloud);
   for (const f of getFloors(c)) {
+    // Rendered light layers: each lamp's picture follows its entity, and the
+    // sun pictures follow sun.sun — the same freeze trap as everything below.
+    const ll = lightLayerWatch(f);
+    for (const id of ll.entities) ids.add(id);
+    if (ll.sun) {
+      ids.add("sun.sun");
+      if (typeof c.cloudCoverEntity === "string" && c.cloudCoverEntity.trim()) ids.add(c.cloudCoverEntity.trim());
+    }
     for (const o of f.openings) {
       if (o.entity) ids.add(o.entity);
+      for (const pane of windowPanes(o)) if (pane.entity) ids.add(pane.entity);
       if (o.shutterEntity) ids.add(o.shutterEntity);
       // The opening's second leaf (issues #145, #159). Exactly the trap named
       // above, and the worst version of it: the leaf is not frozen, it catches
@@ -133,9 +221,17 @@ export function collectWatchedEntities(c: FloorplanCardConfig): Set<string> {
       // intermittent rather than broken.
       if (o.secondaryEntity) ids.add(o.secondaryEntity);
       if (o.shutterSecondaryEntity) ids.add(o.shutterSecondaryEntity);
+      // The tilt sensor (issue #409): the contact reads open whether tilted
+      // or swung, so only this one moves between the two.
+      if (o.tiltEntity) ids.add(o.tiltEntity);
     }
+    // Screens (Floor.screens): the picture changes with the entity.
+    for (const sc of f.screens ?? []) if (sc?.entity) ids.add(sc.entity);
     for (const it of f.items) {
       if (it.entity) ids.add(it.entity);
+      // The room a device follows (FloorItem.follow).
+      const follow = itemFollow(it);
+      if (follow?.entity) ids.add(follow.entity);
       // Every reading beyond the device's own state (issue #180), legacy
       // second entity included — one pool, so one loop. Same trap as the
       // opening's second leaf above: miss one and that line of the label is
@@ -145,12 +241,25 @@ export function collectWatchedEntities(c: FloorplanCardConfig): Set<string> {
       if (it.hideStateEntity) ids.add(it.hideStateEntity);
       if (it.hideBadgeEntity) ids.add(it.hideBadgeEntity);
       for (const r of itemReadings(it)) if (r.entity) ids.add(r.entity);
+      // Visibility conditions (issue #407), same reason as furniture's below.
+      if (it.visibility) {
+        for (const ent of collectConditionEntities(it.visibility)) ids.add(ent);
+      }
     }
-    // Entity-bound furniture (issue #82) — without this the card never
-    // re-renders when the soil sensor moves, and the plant stays its
-    // first-painted color forever.
+    // Entity-bound text (issue #225). Same trap as the furniture below and the
+    // areas after it: miss this and the number is painted once and then frozen,
+    // catching up only when some *other* watched entity happens to move.
+    for (const t of f.texts) {
+      if (t.entity) ids.add(t.entity);
+    }
+    // Entity-bound furniture (issue #82) and conditional visibility (issue #310) —
+    // without these the card never re-renders when the bound entity or condition sensor moves.
     for (const fu of f.furniture) {
       if (fu.entity) ids.add(fu.entity);
+      if (fu.screenEntity) ids.add(fu.screenEntity);
+      if (fu.visibility) {
+        for (const ent of collectConditionEntities(fu.visibility, fu.entity)) ids.add(ent);
+      }
     }
     // Entity-bound areas (issue #6) — same reasoning as furniture above: miss
     // these and a room's color is painted once and then frozen, because
@@ -164,6 +273,14 @@ export function collectWatchedEntities(c: FloorplanCardConfig): Set<string> {
         if (s?.presence?.entity) ids.add(s.presence.entity);
       }
     }
+    for (const p of floorPanels(f)) {
+      for (const m of p.metrics ?? []) {
+        if (m.entity) ids.add(m.entity);
+      }
+    }
+    if (f.summary?.temperatureEntity) ids.add(f.summary.temperatureEntity);
+    if (f.summary?.humidityEntity) ids.add(f.summary.humidityEntity);
+    if (f.summary?.presenceEntity) ids.add(f.summary.presenceEntity);
   }
   return ids;
 }
@@ -181,11 +298,61 @@ export function entityAttributeText(
   if (!entityId || !hass) return NO_STATE;
   const stateObj = hass.states[entityId];
   if (!stateObj) return NO_STATE;
-  const fmt = (hass as { formatEntityAttributeValue?: (s: unknown, a: string) => string })
-    .formatEntityAttributeValue;
+  const fmt = hass.formatEntityAttributeValue;
   if (typeof fmt === "function") return fmt(stateObj, attribute);
   const raw = (stateObj.attributes as Record<string, unknown>)?.[attribute];
   return raw === undefined || raw === null || raw === "" ? NO_STATE : String(raw);
+}
+
+/**
+ * An entity's name as HA's own cards show it, or `undefined` when there is
+ * nothing to call it (issue #417) — no entity, no state object, or no name.
+ *
+ * This is only ever the fallback behind a name set in the config, so it
+ * answers `undefined` rather than `""` or the entity id: each caller keeps its
+ * own last resort (`?? id`, `|| item.entity`), exactly as before.
+ *
+ * Uses HA's `formatEntityName` from HA 2026.4 (see
+ * {@link nameFormatterUsable}), so an unnamed item reads the same as an
+ * unnamed tile next to it; otherwise the `friendly_name` attribute, which is
+ * what every HA before the 2026.11 naming change showed.
+ */
+export function entityNameText(
+  hass: RenderHass | undefined,
+  entityId: string | undefined,
+): string | undefined {
+  if (!entityId || !hass) return undefined;
+  const stateObj = hass.states[entityId];
+  if (!stateObj) return undefined;
+  const friendly = stateObj.attributes?.friendly_name as string | undefined;
+  const fmt = hass.formatEntityName;
+  if (typeof fmt !== "function" || !nameFormatterUsable(hass.config?.version)) {
+    return friendly || undefined;
+  }
+  // An empty answer counts as no answer, so a blank never beats a name.
+  return fmt(stateObj) || friendly || undefined;
+}
+
+/**
+ * Whether this HA's `formatEntityName` can be called with the state object
+ * alone and answer what HA's own cards show for an entity nobody has named.
+ *
+ * The function is older than that behaviour, so finding it on `hass` proves
+ * nothing. Read from the frontend each release shipped:
+ *
+ * - 2025.10 requires a second argument and throws without one;
+ * - 2025.11 to 2026.3 answer "device name, entity name", while HA's own cards
+ *   still showed the friendly name;
+ * - 2026.4 on answers what HA's cards show: the friendly name up to 2026.10,
+ *   the name composed from the registries since 2026.11.
+ *
+ * A version that cannot be read counts as too old. The friendly name is never
+ * broken there, only possibly out of step.
+ */
+function nameFormatterUsable(version: string | undefined): boolean {
+  const [year, month] = (version ?? "").split(".").map(Number);
+  if (!Number.isFinite(year) || !Number.isFinite(month)) return false;
+  return year > 2026 || (year === 2026 && month >= 4);
 }
 
 /**
@@ -260,6 +427,37 @@ export function itemStateText(
   return item.attribute
     ? entityAttributeText(hass, item.entity, item.attribute)
     : entityStateText(hass, item.entity);
+}
+
+/**
+ * What a free text label actually draws (issue #225).
+ *
+ * Unbound it is the words as typed, which is every text on every plan drawn
+ * before this existed. Bound to an entity it is that entity's reading —
+ * formatted the way Home Assistant formats it anywhere else, so a power sensor
+ * reads `1.2 kW` and its display precision is the entity's own setting rather
+ * than something to configure again here.
+ *
+ * With **both**, the words are a prefix: `PV` and a reading of `1.2 kW` draw
+ * `PV 1.2 kW`. One rule rather than a placeholder syntax to learn, and it
+ * covers the two things people write — a bare number, or a number with a word
+ * in front of it saying which number it is.
+ *
+ * A joining space, not the ` · ` a device's label uses between its own
+ * readings: this is one reading with a name, not a list.
+ */
+export function textLabel(
+  hass: RenderHass | undefined,
+  t: Pick<FloorText, "text" | "entity" | "attribute">,
+): string {
+  // `?? ""` rather than `t.text`: an emptied optional text field is stored as
+  // absent, so an unbound label with no words has no `text` at all — and this
+  // returns a string to every caller, always.
+  if (!t.entity) return t.text ?? "";
+  const value = t.attribute
+    ? entityAttributeText(hass, t.entity, t.attribute)
+    : entityStateText(hass, t.entity);
+  return t.text ? `${t.text} ${value}` : value;
 }
 
 /**
@@ -353,6 +551,38 @@ export function areaColor(a: Area, state: string | undefined): string | undefine
   if (rule) return cssColor(rule);
   if (a.activeColor && entityIsActive(a.entity, state)) return cssColor(a.activeColor);
   return undefined;
+}
+
+/**
+ * Whether this entity can drive a cast-light pool.
+ *
+ * {@link glowPaint} draws a pool while the entity's state is `on`. A light
+ * publishes that it has such a state through `supported_color_modes`
+ * (`onoff`, `brightness`, or a colour mode), and those modes stay on the
+ * entity while it is off or unavailable. A switch publishes no colour modes;
+ * on and off are its whole state, which is the same signal the pool reads.
+ * A plug's device class is `outlet` or `switch`, and those are still that
+ * on/off state. A reading — a unit, an HVAC mode, any other device class —
+ * is not a lamp.
+ */
+export function entitySupportsGlow(
+  entity: { state?: string; attributes?: Record<string, unknown> } | null | undefined,
+): boolean {
+  if (!entity) return false;
+  const attrs = entity.attributes ?? {};
+  const modes = attrs.supported_color_modes;
+  if (Array.isArray(modes) && modes.length > 0) return true;
+  if (typeof attrs.unit_of_measurement === "string" && attrs.unit_of_measurement.length > 0) {
+    return false;
+  }
+  if (attrs.hvac_modes != null) return false;
+  const deviceClass = attrs.device_class;
+  // Home Assistant's switch device classes stay on/off controls even while the
+  // entity is unavailable. Any other class is a reading (motion, door,
+  // temperature) whose "on" is not a lamp.
+  if (deviceClass === "outlet" || deviceClass === "switch") return true;
+  if (typeof deviceClass === "string" && deviceClass.length > 0) return false;
+  return entity.state === "on" || entity.state === "off";
 }
 
 /** The light a device casts right now: a color and how strong at the center. */
@@ -502,13 +732,7 @@ export function editorGlowPaint(
  */
 /** Perpendicular distance from a point to a wall segment. */
 function pointWallDist(x: number, y: number, w: Wall): number {
-  const dx = w.x2 - w.x1;
-  const dy = w.y2 - w.y1;
-  const len2 = dx * dx + dy * dy;
-  const t = len2 === 0 ? 0 : Math.max(0, Math.min(1, ((x - w.x1) * dx + (y - w.y1) * dy) / len2));
-  const px = w.x1 + t * dx;
-  const py = w.y1 + t * dy;
-  return Math.hypot(x - px, y - py);
+  return distToSegment(x, y, { x: w.x1, y: w.y1 }, { x: w.x2, y: w.y2 });
 }
 
 /** Distance along a ray from (cx,cy) toward (dx,dy) to a segment, or undefined. */
@@ -626,10 +850,26 @@ function clipWallToBox(
  * and the mean of it is itself.
  */
 export function openingClearFraction(o: Opening, amount: number, secondAmount?: number): number {
+  // Nothing in the gap, so all of it is always clear (issue #309) — the
+  // mirror of the fixed pane below, and asked first for the same reason: a
+  // bound sensor must not be able to shut it.
+  if (openingIsPassage(o)) return 1;
+  // Nothing moves, so nothing is ever clear — whatever a bound sensor says
+  // (issue #218). Asked before `amount` is even read, because a fixed pane
+  // with a contact on it is exactly the case that would otherwise open.
+  if (openingMotion(o) === "fixed") return 0;
   const a1 = Math.max(0, Math.min(1, amount));
   const a2 = Math.max(0, Math.min(1, secondAmount ?? amount));
+  // A sash narrower than its frame clears only its own share of the opening
+  // (issue #218): swung fully open, a half-width sash leaves half the glass
+  // still in place. `openingSashSpan` is 1 for everything else, so this is
+  // the identity for every opening that has always filled its frame.
   if (openingMotion(o) === "swing")
-    return openingSash(o) === "double" ? (a1 + a2) / 2 : a1;
+    return openingSash(o) === "double" ? (a1 + a2) / 2 : a1 * openingSashSpan(o);
+  // A top-hinged sash leaves the plan rather than sweeping across it (issue
+  // #272), so nothing of it is left in the gap: open it and the whole width is
+  // clear. One leaf, so `secondAmount` has nothing to average with.
+  if (openingMotion(o) === "awning") return a1;
   switch (sliderStyleOf(o)) {
     case "biparting":
       // Each leaf recesses into its own wall, so between them they can clear
@@ -647,22 +887,13 @@ export function openingClearFraction(o: Opening, amount: number, secondAmount?: 
 
 /**
  * How much of an opening's gap a lamp's cast pool passes through — the same
- * question {@link openingClearFraction} answers, except glass admits its
- * whole gap however its sash is sitting, the same rule {@link
- * openingSunFraction} already applies to sunlight and by the same field:
- * {@link openingIsGlazed}. `glazed` means one thing — is this opening glass —
- * and a lamp's light passing through glass same as sunlight does is that one
- * fact read twice, not two different rules that happen to agree.
+ * question {@link openingClearFraction} answers, except that clear glass
+ * admits its whole gap however its sash is sitting.
  *
- * One exception sunlight doesn't need: a **roll-motion** window is a blind,
- * shutter, shade, curtain or awning bound as the opening's own entity (an
- * auto-detected `device_class`, see {@link openingFromDeviceClass}) — a
- * covering standing in for the glass behind it, not the glass itself. Glazed
- * by the same default every window gets, it would read as always-clear no
- * matter how far down it actually is, defeating the one thing binding it was
- * for. So it keeps {@link openingClearFraction}'s answer regardless of
- * `glazed` — the roll-up rule {@link openingClearFraction}'s own docs
- * describe, honoured here too.
+ * Which openings count as clear glass is {@link openingGlassIsClear}, the one
+ * rule sunlight reads too ({@link openingSunFraction}) — including its
+ * roll-motion exception, which sunlight was missing until that helper existed.
+ * Read its docs for the rule and for the blind/shade/curtain gap it leaves.
  *
  * A shutter — the separate `shutterEntity` layered over an opening — overrides
  * the glass, same priority {@link openingSunFraction} gives it: rolled down,
@@ -682,7 +913,7 @@ export function glowClearFraction(
   shutter?: number,
 ): number {
   if (shutter !== undefined && shutter <= 0) return 0;
-  if (openingIsGlazed(o) && openingMotion(o) !== "roll") return 1;
+  if (openingGlassIsClear(o)) return 1;
   return openingClearFraction(o, amount, secondAmount);
 }
 
@@ -702,7 +933,7 @@ export function glowClearSpan(
   shutter?: number,
 ): [number, number] {
   if (shutter !== undefined && shutter <= 0) return [0, 0];
-  if (openingIsGlazed(o) && openingMotion(o) !== "roll") return [0, 1];
+  if (openingGlassIsClear(o)) return [0, 1];
   return openingClearSpan(o, amount, secondAmount);
 }
 
@@ -736,6 +967,16 @@ export function openingClearSpan(
 ): [number, number] {
   const clear = openingClearFraction(o, amount, secondAmount);
   const centred: [number, number] = [(1 - clear) / 2, (1 + clear) / 2];
+  // A sash narrower than its frame is hinged at one jamb with fixed glass
+  // beside it, so what it clears is at *that* jamb — never in the middle,
+  // where the pane is (issue #218). Placed rather than centred because it can
+  // be: `sashSpan` is new config, so no existing plan can light up
+  // differently for it, which is exactly the argument that keeps the centred
+  // approximation for everything below.
+  if (openingSashSpan(o) < 1) {
+    const span: [number, number] = [0, clear];
+    return o.flipH ? [1 - span[1], 1 - span[0]] : span;
+  }
   if (openingMotion(o) !== "swing" || openingSash(o) !== "double") return centred;
   // Each leaf is hinged at its own jamb and covers its own half, so its
   // projection on the wall shrinks toward that jamb as it swings: the first
@@ -802,6 +1043,12 @@ export function wallsLightPassesThrough(
   // same handful of questions.
   const open: Array<{ o: Opening; span: [number, number] }> = [];
   for (const o of openings) {
+    // A skylight is a hole in the ceiling, so it is a gap in no wall at all —
+    // and the test below is only "does its centre lie on this wall", which a
+    // roof light drawn over one passes by coincidence. Left in, a velux
+    // hanging above a partition sawed that partition in half for every lamp
+    // and every beam of sun in the plan.
+    if (openingIsSkylight(o)) continue;
     const answer = openAmount(o);
     // A number is a width with no opinion about placement, so it centres; a
     // pair is a placement already worked out. Both are clamped here rather
@@ -893,10 +1140,12 @@ export function glowReach(
   cy: number,
   r: number,
   walls: readonly Wall[],
+  /** Lamps ignore their mounting wall; daylight must also see nearby partitions. */
+  wallClearance = WALL_THICKNESS,
 ): Array<{ x: number; y: number }> | undefined {
   const blocking = walls.filter((w) => {
     const d = pointWallDist(cx, cy, w);
-    return d < r && d > WALL_THICKNESS;
+    return d < r && d > wallClearance;
   });
   if (!blocking.length) return undefined;
   const m = r * 1.01;
@@ -948,9 +1197,18 @@ export function renderGlow(
   // Brightness-scaled (issue #123), computed once on the paint so the pool and
   // the sun-dimming clearing are the same size for the same lamp.
   const r = paint.radius;
+  // An LED strip (issue #298) casts along its run rather than from a point.
+  const run = stripRun(item);
+  if (run) {
+    const reachAlong = walls?.length ? stripReach(run, r, walls) : undefined;
+    return renderStripPool(run, r, paint.color, paint.opacity, gradientId, reachAlong, "fp-glow");
+  }
   // Walls block light (issue #108): clip the pool to what the lamp can see.
   const reach = walls?.length ? glowReach(item.x, item.y, r, walls) : undefined;
   const clipId = `${gradientId}-clip`;
+  // A spot (issue #388) lights a cone of the same pool.
+  const cone = spotCone(item);
+  const coneId = `${gradientId}-cone`;
   return svg`
     ${
       reach
@@ -959,6 +1217,7 @@ export function renderGlow(
               </clipPath>`
         : nothing
     }
+    ${cone ? renderConeMask(coneId, item.x, item.y, r, cone) : nothing}
     <radialGradient id=${gradientId} gradientUnits="userSpaceOnUse"
                     cx=${item.x} cy=${item.y} r=${r}>
       <stop offset="0" stop-color=${paint.color} stop-opacity=${paint.opacity} />
@@ -966,7 +1225,391 @@ export function renderGlow(
     </radialGradient>
     <circle class="fp-glow" cx=${item.x} cy=${item.y} r=${r}
             fill=${`url(#${gradientId})`}
-            clip-path=${reach ? `url(#${clipId})` : nothing} />`;
+            clip-path=${reach ? `url(#${clipId})` : nothing}
+            mask=${cone ? `url(#${coneId})` : nothing} />`;
+}
+
+/**
+ * A spot's cone (issue #388): which way it points, as a bearing on the plan
+ * (0° up, clockwise, like a ripple's), and how wide it opens. Undefined for
+ * the ordinary pool all round — no width, 360° or more — and for a strip,
+ * whose run already says which way it lights.
+ */
+export interface SpotCone {
+  bearing: number;
+  width: number;
+}
+
+export function spotCone(
+  item: Pick<FloorItem, "glowWidth" | "glowDirection" | "stripLength">,
+): SpotCone | undefined {
+  if (cssNumber(item.stripLength, 0) >= MIN_STRIP_LENGTH) return undefined;
+  const width = cssNumber(item.glowWidth, 360);
+  if (!(width < 360)) return undefined;
+  const bearing = cssNumber(item.glowDirection, 0);
+  return { bearing: ((bearing % 360) + 360) % 360, width: Math.max(MIN_SPOT_WIDTH, width) };
+}
+
+/**
+ * The points of a wedge from (cx, cy) out to radius `r`, centred on `bearing`
+ * and `half` degrees either side of it: the apex, then the arc. A half of 180
+ * or more is the whole disc.
+ */
+export function conePoints(
+  cx: number,
+  cy: number,
+  r: number,
+  bearing: number,
+  half: number,
+): Array<{ x: number; y: number }> {
+  const at = (deg: number) => {
+    const a = (deg * Math.PI) / 180;
+    return { x: round2(cx + Math.sin(a) * r), y: round2(cy - Math.cos(a) * r) };
+  };
+  if (half >= 180) {
+    return Array.from({ length: 36 }, (_, i) => at(i * 10));
+  }
+  // An arc point every 10° or so keeps the curve round at any width.
+  const steps = Math.max(2, Math.ceil((half * 2) / 10));
+  const arc = Array.from({ length: steps + 1 }, (_, i) => at(bearing - half + (2 * half * i) / steps));
+  return [{ x: round2(cx), y: round2(cy) }, ...arc];
+}
+
+/** Layers in a cone's soft edge: enough that the steps do not show. */
+const CONE_EDGE_LAYERS = 20;
+
+/**
+ * The `<mask>` that shapes a pool into a spot's cone (issue #388), with a soft
+ * edge rather than a hard cut. SVG has no conic gradient, so the edge is a
+ * stack of nested wedges, each a little narrower than the last. Opacities
+ * compound, so the widest gets 1/n, the next 1/(n-1), and so on to the
+ * narrowest at 1: a point inside the widest m of them is then exactly m/n
+ * opaque, an even fade across the edge and the whole light inside it.
+ * The light fades along the cone on its own, from the pool's radial falloff.
+ */
+export function renderConeMask(
+  id: string,
+  cx: number,
+  cy: number,
+  r: number,
+  cone: SpotCone,
+): SVGTemplateResult {
+  const half = cone.width / 2;
+  // The edge's spread scales with the cone, so a narrow beam stays narrow.
+  const feather = Math.max(2, Math.min(12, cone.width * 0.15));
+  // The fade is centred on the nominal edge, so the beam reads as the width
+  // it was given.
+  const inner = Math.max(0.5, half - feather);
+  const outer = half + feather;
+  const R = r * 1.02;
+  const n = CONE_EDGE_LAYERS;
+  const wedges = Array.from({ length: n }, (_, i) => {
+    // Widest first; i counts in from the outside.
+    const h = outer - ((outer - inner) * i) / (n - 1);
+    return {
+      points: conePoints(cx, cy, R, cone.bearing, h)
+        .map((p) => `${p.x},${p.y}`)
+        .join(" "),
+      opacity: round2(1 / (n - i)),
+    };
+  });
+  return svg`<mask id=${id} maskUnits="userSpaceOnUse"
+                   x=${round2(cx - R)} y=${round2(cy - R)} width=${round2(R * 2)} height=${round2(R * 2)}>
+    ${wedges.map((w) => svg`<polygon points=${w.points} fill="#fff" fill-opacity=${w.opacity} />`)}
+  </mask>`;
+}
+
+/**
+ * An LED strip's run on the plan (issue #298): where its two ends are, the way
+ * it runs, and which side of it is lit.
+ */
+export interface StripRun {
+  x1: number;
+  y1: number;
+  x2: number;
+  y2: number;
+  /** Unit vector from the first end to the second. */
+  dx: number;
+  dy: number;
+  length: number;
+  side: StripSide;
+}
+
+const round2 = (v: number) => Math.round(v * 100) / 100;
+
+/**
+ * The run a device casts along, or undefined for an ordinary point lamp — no
+ * length, or one too short to have a direction worth lighting across.
+ *
+ * Centred on the device, so the icon sits at the strip's middle and dragging
+ * the device carries the whole run with it.
+ */
+export function stripRun(
+  item: Pick<FloorItem, "x" | "y" | "stripLength" | "stripAngle" | "stripSide">,
+): StripRun | undefined {
+  const length = cssNumber(item.stripLength, 0);
+  if (!(length >= MIN_STRIP_LENGTH)) return undefined;
+  const a = (cssNumber(item.stripAngle, 0) * Math.PI) / 180;
+  const dx = Math.cos(a);
+  const dy = Math.sin(a);
+  const h = length / 2;
+  return {
+    x1: round2(item.x - dx * h),
+    y1: round2(item.y - dy * h),
+    x2: round2(item.x + dx * h),
+    y2: round2(item.y + dy * h),
+    dx,
+    dy,
+    length,
+    side: item.stripSide === "left" || item.stripSide === "right" ? item.stripSide : "both",
+  };
+}
+
+/**
+ * The inverse of {@link stripRun}: the device fields that put a strip's ends
+ * at these two points. The editor drags an end and writes this back.
+ */
+export function stripFromEnds(
+  x1: number,
+  y1: number,
+  x2: number,
+  y2: number,
+): Pick<FloorItem, "x" | "y" | "stripLength" | "stripAngle"> {
+  const deg = (Math.atan2(y2 - y1, x2 - x1) * 180) / Math.PI;
+  return {
+    x: round2((x1 + x2) / 2),
+    y: round2((y1 + y2) / 2),
+    stripLength: round2(Math.hypot(x2 - x1, y2 - y1)),
+    stripAngle: round2(((deg % 360) + 360) % 360),
+  };
+}
+
+/** The normal a strip lights along: its left as it runs, or its right. */
+function stripNormal(run: StripRun): { nx: number; ny: number } {
+  // y points down on the plan, so "left" of (dx, dy) is (dy, -dx).
+  return run.side === "right" ? { nx: -run.dy, ny: run.dx } : { nx: run.dy, ny: -run.dx };
+}
+
+/** Most points a strip's wall occlusion is sampled from, however long it runs. */
+const STRIP_SAMPLES_MAX = 16;
+
+/** One piece of what a strip can see: a {@link glowReach} polygon, or a whole disc. */
+export type StripReachPart =
+  | { points: Array<{ x: number; y: number }> }
+  | { cx: number; cy: number; r: number };
+
+/**
+ * What an LED strip can see past the walls (issue #298): the union of
+ * {@link glowReach} from points along its run, or undefined when no wall gets
+ * in the way of any of them.
+ *
+ * A point lamp's sweep needs one centre, and a strip has none — so it is
+ * sampled, and every sample's reach is widened by the gap to the next one, so
+ * the union always covers the pool between them. Samples stop short of each
+ * end by more than a wall's width: a strip run into a room corner sits on the
+ * wall that crosses there, and from on top of a wall the sweep ignores it — the
+ * end cap would light the room behind the corner.
+ *
+ * A one-sided strip is sampled a wall's width out on its lit side, off the
+ * wall it is mounted on, so the walls it runs between still count. The pool's
+ * own shape already stops at the run, so the mounting wall needs no help to
+ * keep the far room dark.
+ */
+export function stripReach(
+  run: StripRun,
+  r: number,
+  walls: readonly Wall[],
+): StripReachPart[] | undefined {
+  const inset = Math.min(WALL_THICKNESS * 1.5, run.length / 2);
+  const span = run.length - inset * 2;
+  const count =
+    span <= 0
+      ? 1
+      : Math.min(STRIP_SAMPLES_MAX, Math.ceil(span / Math.max(r / 2, WALL_THICKNESS)) + 1);
+  const gap = count > 1 ? span / (count - 1) : 0;
+  const off = run.side === "both" ? 0 : WALL_THICKNESS;
+  const { nx, ny } = stripNormal(run);
+  // Every point of the pool is within `r` of the run, every point of the run
+  // within max(inset, gap / 2) of a sample, and each sample `off` from the run.
+  const reachR = r + Math.max(inset, gap / 2) + off;
+  const parts: StripReachPart[] = [];
+  let blocked = false;
+  for (let i = 0; i < count; i++) {
+    const t = count > 1 ? inset + gap * i : run.length / 2;
+    const cx = run.x1 + run.dx * t + nx * off;
+    const cy = run.y1 + run.dy * t + ny * off;
+    const points = glowReach(cx, cy, reachR, walls);
+    if (points) blocked = true;
+    parts.push(points ? { points } : { cx: round2(cx), cy: round2(cy), r: round2(reachR) });
+  }
+  return blocked ? parts : undefined;
+}
+
+/**
+ * An LED strip's pool (issue #298): the point lamp's falloff swept along a run.
+ *
+ * A capsule — a band with a gradient across it, and a disc at each end with
+ * the lamp's own radial gradient — so the light fades the same way at every
+ * edge. A row of point pools instead reads as beads, and where screen-blended
+ * pools overlap the strip's middle would outshine its ends.
+ *
+ * The pieces only build the **falloff**, as an opaque grey mask, and the light
+ * itself is one rectangle drawn through it. Painting the pieces translucent and
+ * side by side left a seam at each end (a review on #372): each piece's edge
+ * at the join is anti-aliased on its own, so the backdrop shows through the
+ * shared pixel — a hairline across the whole depth of the pool. Opaque pieces
+ * cover rather than add. The caps go down first, each clipped to its own half
+ * of the run so they do not paint over each other on a short strip, and the
+ * band covers the join last, so at an edge pixel it blends with a cap that
+ * already holds almost the same value. What is left is a fraction of a pixel's
+ * error beside the run line, under the strip's own stroke.
+ *
+ * One-sided, the band runs from the strip out to its lit side only, and the
+ * end caps are quarter discs.
+ *
+ * Shared by the glow and the sun-dimming mask, which paint the same shape in a
+ * colour and in black — `cls` is the glow's blend class, left off in the mask.
+ */
+export function renderStripPool(
+  run: StripRun,
+  r: number,
+  color: string,
+  opacity: number,
+  gid: string,
+  reach: readonly StripReachPart[] | undefined,
+  cls?: string,
+): SVGTemplateResult {
+  const { nx, ny } = stripNormal(run);
+  const { x1, y1, x2, y2, dx, dy } = run;
+  const both = run.side === "both";
+  // How far the pool reaches back across the run: as far as forward for a
+  // free strip, not at all for one on a wall.
+  const back = both ? r : 0;
+  const pt = (x: number, y: number) => `${round2(x)},${round2(y)}`;
+  const band = [
+    pt(x1 - nx * back, y1 - ny * back),
+    pt(x2 - nx * back, y2 - ny * back),
+    pt(x2 + nx * r, y2 + ny * r),
+    pt(x1 + nx * r, y1 + ny * r),
+  ].join(" ");
+  const mx = (x1 + x2) / 2;
+  const my = (y1 + y2) / 2;
+  // An end's half of the plane, from the middle of the run out past its end;
+  // (sx, sy) points away from the strip. Its edge at the middle lies under
+  // the band, which is what keeps it from showing.
+  const cap = (ex: number, ey: number, sx: number, sy: number) =>
+    [
+      pt(mx - nx * back, my - ny * back),
+      pt(mx + nx * r, my + ny * r),
+      pt(ex + nx * r + sx * r, ey + ny * r + sy * r),
+      pt(ex - nx * back + sx * r, ey - ny * back + sy * r),
+    ].join(" ");
+  // The mask's region and the light's rectangle: the run, r out on every side.
+  const box = {
+    x: round2(Math.min(x1, x2) - r - 1),
+    y: round2(Math.min(y1, y2) - r - 1),
+    w: round2(Math.abs(x2 - x1) + r * 2 + 2),
+    h: round2(Math.abs(y2 - y1) + r * 2 + 2),
+  };
+  const clipId = `${gid}-clip`;
+  const capGradient = (k: string, ex: number, ey: number) => svg`
+    <radialGradient id=${`${gid}-${k}`} gradientUnits="userSpaceOnUse"
+                    cx=${ex} cy=${ey} r=${r}>
+      <stop offset="0" stop-color="#fff" />
+      <stop offset="1" stop-color="#000" />
+    </radialGradient>`;
+  return svg`
+    ${
+      reach
+        ? svg`<clipPath id=${clipId}>
+                ${reach.map((p) =>
+                  "points" in p
+                    ? svg`<polygon points=${p.points.map((q) => `${q.x},${q.y}`).join(" ")} />`
+                    : svg`<circle cx=${p.cx} cy=${p.cy} r=${p.r} />`
+                )}
+              </clipPath>`
+        : nothing
+    }
+    <linearGradient id=${`${gid}-run`} gradientUnits="userSpaceOnUse"
+                    x1=${round2(mx - nx * back)} y1=${round2(my - ny * back)}
+                    x2=${round2(mx + nx * r)} y2=${round2(my + ny * r)}>
+      ${
+        both
+          ? svg`<stop offset="0" stop-color="#000" />
+                <stop offset="0.5" stop-color="#fff" />`
+          : svg`<stop offset="0" stop-color="#fff" />`
+      }
+      <stop offset="1" stop-color="#000" />
+    </linearGradient>
+    ${capGradient("a", x1, y1)}
+    ${capGradient("b", x2, y2)}
+    <clipPath id=${`${gid}-ca`}><polygon points=${cap(x1, y1, -dx, -dy)} /></clipPath>
+    <clipPath id=${`${gid}-cb`}><polygon points=${cap(x2, y2, dx, dy)} /></clipPath>
+    <mask id=${`${gid}-fall`} maskUnits="userSpaceOnUse"
+          x=${box.x} y=${box.y} width=${box.w} height=${box.h}>
+      <circle cx=${x1} cy=${y1} r=${r} fill=${`url(#${gid}-a)`} clip-path=${`url(#${gid}-ca)`} />
+      <circle cx=${x2} cy=${y2} r=${r} fill=${`url(#${gid}-b)`} clip-path=${`url(#${gid}-cb)`} />
+      <polygon points=${band} fill=${`url(#${gid}-run)`} />
+    </mask>
+    <g class=${cls ?? nothing} clip-path=${reach ? `url(#${clipId})` : nothing}>
+      <rect x=${box.x} y=${box.y} width=${box.w} height=${box.h}
+            fill=${color} fill-opacity=${opacity} mask=${`url(#${gid}-fall)`} />
+    </g>`;
+}
+
+/**
+ * The strip itself (issue #298), drawn along its run so it reads as a light
+ * source rather than as structure: a thin line in the light's own colour while
+ * it is on, and a dashed one while it is off — the pool is gone then, and the
+ * strip should not vanish with it.
+ *
+ * A one-sided strip draws just in front of its wall, a wall's width out on its
+ * lit side, rather than down the centreline: there it shows which side it
+ * lights, and the isometric view's standing walls do not bury it (review on
+ * #372) — half a width would put it exactly on the foot of the wall's face.
+ * Only the line moves; the pool is still cast from the run.
+ *
+ * `color` is the paint's, already through the allowlist; undefined is off. A
+ * style rather than a `stroke` attribute, which the stylesheet's own would beat.
+ */
+export function renderStripLine(run: StripRun, color: string | undefined): SVGTemplateResult {
+  const { nx, ny } = stripNormal(run);
+  const off = run.side === "both" ? 0 : WALL_THICKNESS;
+  return svg`<line class=${color ? "fp-strip on" : "fp-strip"}
+                   x1=${round2(run.x1 + nx * off)} y1=${round2(run.y1 + ny * off)}
+                   x2=${round2(run.x2 + nx * off)} y2=${round2(run.y2 + ny * off)}
+                   style=${color ? `stroke: ${color}` : nothing} />`;
+}
+
+/**
+ * The outline of a strip's pool at radius `r`, as a path — the editor's guide
+ * for a selected strip, as the dashed circle is for a point lamp (issue #108).
+ * Traces the shape {@link renderStripPool} fills: a capsule, or half of one.
+ */
+export function stripOutline(run: StripRun, r: number): string {
+  const { nx, ny } = stripNormal(run);
+  const { x1, y1, x2, y2, dx, dy } = run;
+  const p = (x: number, y: number) => `${round2(x)} ${round2(y)}`;
+  // Arcs turn the same way the normal does: clockwise on screen from the left.
+  const sweep = run.side === "right" ? 0 : 1;
+  const arc = (x: number, y: number) => `A ${round2(r)} ${round2(r)} 0 0 ${sweep} ${p(x, y)}`;
+  if (run.side === "both") {
+    return [
+      `M ${p(x1 + nx * r, y1 + ny * r)}`,
+      `L ${p(x2 + nx * r, y2 + ny * r)}`,
+      arc(x2 - nx * r, y2 - ny * r),
+      `L ${p(x1 - nx * r, y1 - ny * r)}`,
+      arc(x1 + nx * r, y1 + ny * r),
+      "Z",
+    ].join(" ");
+  }
+  return [
+    `M ${p(x1 - dx * r, y1 - dy * r)}`,
+    arc(x1 + nx * r, y1 + ny * r),
+    `L ${p(x2 + nx * r, y2 + ny * r)}`,
+    arc(x2 + dx * r, y2 + dy * r),
+    "Z",
+  ].join(" ");
 }
 
 /**
@@ -991,6 +1634,10 @@ export function renderGlow(
  *
  * Only Cast-light devices qualify — they are the ones that define a radius.
  * Returns `nothing` when no lamp does, so an ordinary plan pays for no mask.
+ *
+ * `extra` is anything else that holds the night back, painted in black over
+ * the lamps — the moon's patches (issue #201), which clear the dim where they
+ * land the way a lamp's pool does.
  */
 export function renderSunDimMask(
   items: readonly FloorItem[],
@@ -999,6 +1646,7 @@ export function renderSunDimMask(
   height: number,
   id: string,
   walls?: readonly Wall[],
+  extra: SVGTemplateResult | typeof nothing = nothing,
 ): SVGTemplateResult | typeof nothing {
   // Strength per item, by INDEX — undefined where the lamp contributes nothing.
   // Deliberately not compacted: see the map below.
@@ -1015,7 +1663,7 @@ export function renderSunDimMask(
       radius: paint.radius,
     };
   });
-  if (!clearings.some((v) => v !== undefined)) return nothing;
+  if (!clearings.some((v) => v !== undefined) && extra === nothing) return nothing;
 
   const pad = WALL_THICKNESS;
   return svg`
@@ -1038,6 +1686,13 @@ export function renderSunDimMask(
           if (clearing === undefined) return nothing;
           const { strength, radius: r } = clearing;
           const gid = `${id}-${i}`;
+          // A strip clears the night along its run, the same shape its pool
+          // takes (issue #298), and walls stop it the same way.
+          const run = stripRun(it);
+          if (run) {
+            const reachAlong = walls?.length ? stripReach(run, r, walls) : undefined;
+            return renderStripPool(run, r, "#000", strength, gid, reachAlong);
+          }
           // Walls stop the clearing exactly as they stop the pool (issue #108),
           // reusing the same visibility polygon — otherwise a lit room lifts
           // the darkness in the room next door, through the wall between them.
@@ -1045,6 +1700,9 @@ export function renderSunDimMask(
           // stays stable when another lamp toggles (issue #119).
           const reach = walls?.length ? glowReach(it.x, it.y, r, walls) : undefined;
           const clipId = `${gid}-clip`;
+          // A spot clears the night only inside its cone (issue #388).
+          const cone = spotCone(it);
+          const coneId = `${gid}-cone`;
           return svg`
             ${
               reach
@@ -1053,22 +1711,28 @@ export function renderSunDimMask(
                       </clipPath>`
                 : nothing
             }
+            ${cone ? renderConeMask(coneId, it.x, it.y, r, cone) : nothing}
             <radialGradient id=${gid} gradientUnits="userSpaceOnUse"
                             cx=${it.x} cy=${it.y} r=${r}>
               <stop offset="0" stop-color="#000" stop-opacity=${strength} />
               <stop offset="1" stop-color="#000" stop-opacity="0" />
             </radialGradient>
             <circle cx=${it.x} cy=${it.y} r=${r} fill=${`url(#${gid})`}
-                    clip-path=${reach ? `url(#${clipId})` : nothing} />`;
+                    clip-path=${reach ? `url(#${clipId})` : nothing}
+                    mask=${cone ? `url(#${coneId})` : nothing} />`;
         })}
+        ${extra}
       </mask>
     </defs>`;
 }
 
 /**
- * A `<mask>` for the whole glow layer that **dims** the light over every
- * furniture footprint. Round-based types cut an ellipse, everything else its
- * rotated rect.
+ * A `<mask>` for the whole glow layer that **dims** the light where furniture
+ * stands, by painting each piece's own symbol geometry into the mask (see
+ * {@link renderFurnitureMask}). The dimmed area follows the piece's outline —
+ * the notch of an L-shaped sectional dims as floor, not the rectangle around
+ * it (issue #248) — and a config's own symbols get the same treatment as the
+ * built-ins.
  *
  * This is a dial with a reported bug at each end, which is why it is a grey
  * and not `black` ({@link FURNITURE_GLOW_TRANSMISSION}):
@@ -1101,23 +1765,113 @@ export function renderGlowMask(
         <rect x=${-pad} y=${-pad} width=${width + pad * 2} height=${height + pad * 2}
               fill="white" />
         ${furniture.map((f) => {
-          const rot = f.angle ? `rotate(${f.angle} ${f.x} ${f.y})` : undefined;
-          // The symbol says which shape its outline is, so a round-bodied piece
-          // casts a round shadow. This used to be a hard-coded list of the three
-          // round types, kept in sync by hand with the same list in the glyph.
-          const roundBase = findSymbol(catalog, f.type)?.footprint === "ellipse";
           // A mask's luminance is its transmission, and the region is already
           // white ("all the light"). So furniture paints *black* at the share
           // it blocks, leaving the share it lets through.
           const blocked = 1 - FURNITURE_GLOW_TRANSMISSION;
-          return roundBase
-            ? svg`<ellipse cx=${f.x} cy=${f.y} rx=${f.w / 2} ry=${f.h / 2}
-                           fill="#000" fill-opacity=${blocked} transform=${rot ?? nothing} />`
-            : svg`<rect x=${f.x - f.w / 2} y=${f.y - f.h / 2} width=${f.w} height=${f.h}
-                        fill="#000" fill-opacity=${blocked} transform=${rot ?? nothing} />`;
+
+          return renderFurnitureMask(f, "#000", "#000", blocked, catalog);
         })}
       </mask>
     </defs>`;
+}
+
+/**
+ * A furniture piece drawn as mask geometry: the same parts the glyph shows,
+ * painted at the share it blocks. {@link renderGlowMask} uses this so the
+ * dimmed footprint matches the piece's real outline — a rectangular crate, a
+ * round table, an L-shaped sectional — rather than the bounding box the mask
+ * used to cut (issue #248).
+ *
+ * A mask's luminance is its transmission, so the piece paints **black** at the
+ * share `overrideOp` it blocks. Only closed geometry (rect, circle, ellipse, a
+ * filled polygon, a path whose every subpath is sealed with `Z`) casts a
+ * shadow across its interior; open line work — a sofa's seat separators, a
+ * tub's rim — blocks just the light its strokes cover, fill or no fill. So a
+ * piece drawn purely as open strokes must have a closed shape outermost for
+ * the mask to read; the `furniture/` authors' note in the README warns about
+ * exactly that.
+ *
+ * The overrides are optional because the same helper can drive a plain
+ * rendering; `color` doubles as the stroke color, `overrideFill` as the fill,
+ * and `overrideOp` as the fill's opacity — passing it is what marks the call
+ * as a mask, which is when open parts lose their fill.
+ */
+export function renderFurnitureMask(
+  f: Furniture,
+  overrideColor?: string,
+  overrideFill?: string,
+  overrideOp?: number,
+  catalog: SymbolCatalog = BUILTIN_SYMBOLS,
+): SVGTemplateResult {
+  const color = overrideColor ?? f.color ?? FURNITURE_COLOR;
+  let symbol = findSymbol(catalog, f.type) ?? FALLBACK_SYMBOL;
+
+  if (overrideOp !== undefined) {
+    // `findSymbol` hands back a reference into the (possibly global) catalog,
+    // so copy the symbol before writing to it — otherwise the mask's opacity
+    // leaks into the furniture the card draws on top.
+    symbol = structuredClone(symbol);
+
+    symbol.parts = symbol.parts.map((p) => {
+      // Only sealed, closed shapes have an interior for the mask to dim. An
+      // open stroke is forced back to no fill at all — SVG fills an open path
+      // by implicitly closing it, so a `role: "body"` path left with its own
+      // fill opacity would smear a wedge the glyph never draws (the tub's rim
+      // in #248's cover image). Zeroing it here, rather than in
+      // `partTemplate`, keeps ordinary furniture rendering untouched.
+      p.style.fillOpacity = closedGeometry(p) ? overrideOp : 0;
+      return p;
+    });
+  }
+
+  const parts = renderSymbolParts(symbol, f.w, f.h, color, overrideFill);
+
+  // `hand: "left"` is the same symbol reflected, not a second drawing \u2014 which is
+  // what the L-shaped sectional's two hands always were, and it now works on any
+  // symbol. A mirror is uniform in |scale|, so strokes keep their width.
+  const mirror = f.hand === "left" ? " scale(-1 1)" : "";
+
+  // No `data-id`/`data-entity` here, unlike `renderFurniture`: this group is
+  // mask *source* geometry, and an unscoped card-mod rule like
+  // `[data-entity="light.kitchen"] { filter: … }` would then repaint the mask
+  // itself, bending the light pool it cuts.
+  return svg`<g class=${`fp-furniture-mask fp-furniture-mask-${cssIdent(f.type) ?? "unknown"}`}
+                transform="translate(${f.x} ${f.y}) rotate(${f.angle ?? 0})${mirror}">${parts}</g>`;
+}
+
+/**
+ * Whether a part is closed geometry a mask can dim across its interior. Open
+ * line work (and an unsealed path) only blocks the light its stroke covers.
+ */
+function closedGeometry(p: SymbolPart): boolean {
+  switch (p.kind) {
+    case "rect":
+    case "circle":
+    case "ellipse":
+      return true;
+    case "poly":
+      return p.closed;
+    case "path": {
+      // Every subpath must be sealed, not just the last one: SVG fills an open
+      // subpath by closing it implicitly, so `M … Z M …` (a trailing open
+      // stroke) and `M … M … Z` (a leading one) both smear a wedge the glyph
+      // never draws. A fresh `M` while the previous subpath is still open is
+      // that second case, so walk the commands rather than reading the last.
+      let open = false;
+      for (const c of p.cmds) {
+        if (c[0] === "M") {
+          if (open) return false;
+          open = true;
+        } else if (c[0] === "Z") {
+          open = false;
+        }
+      }
+      return !open;
+    }
+    case "line":
+      return false;
+  }
 }
 
 /**
@@ -1159,6 +1913,40 @@ export function itemHiddenWhenInactive(
   // No entity, nothing that can be active — hide.
   if (!item.entity) return true;
   return !entityIsActive(item.entity, state);
+}
+
+/**
+ * Whether a device asked to appear only inside its own room, and the plan is
+ * not in that room right now (issue #222, item 1).
+ *
+ * A dense plan cannot show every minor sensor at full zoom without becoming
+ * unreadable, and the room zoom is already the gesture that says "I care about
+ * this room". So this is not a second hiding mechanism so much as a place to
+ * put the ones that only make sense up close: they drop out of the overview and
+ * come back when the room is tapped.
+ *
+ * Which room a device is in is answered geometrically, from the polygon the
+ * plan already draws — a device sitting inside the room *is* in the room, with
+ * nothing to keep in step when either one moves. `planArea` (legacy `area`) overrides that, by the
+ * room's id or its name, for the sensor that belongs to a room but is not drawn
+ * inside it: a doorbell on the porch, a thermostat out in the hall.
+ *
+ * A device with the flag set and no room to be in — no room reference, and not inside
+ * any polygon — never appears on the card. That is the honest reading of what
+ * it asked for, and the editor still draws it, so it stays findable and
+ * fixable rather than becoming furniture the user cannot get back.
+ */
+export function itemHiddenUntilZoomed(
+  item: Pick<FloorItem, "showOnlyWhenZoomed" | "planArea" | "area" | "x" | "y">,
+  zoomedArea: Area | undefined
+): boolean {
+  if (!item.showOnlyWhenZoomed) return false;
+  if (!zoomedArea) return true;
+  // Named room wins over geometry: it is the explicit answer, and it is the
+  // only one available for a device drawn outside every polygon.
+  const planArea = item.planArea ?? item.area;
+  if (planArea) return planArea !== zoomedArea.id && planArea !== zoomedArea.name;
+  return !pointInPolygon(zoomedArea.points ?? [], item.x, item.y);
 }
 
 export function itemBadgeHidden(
@@ -1205,8 +1993,7 @@ export function itemBadgeLabel(
 ): string {
   const parts: string[] = [];
   if (item.showName) {
-    const friendly = item.entity ? hass?.states[item.entity]?.attributes?.friendly_name as string | undefined : undefined;
-    const name = item.name || friendly || item.entity;
+    const name = item.name || entityNameText(hass, item.entity) || item.entity;
     if (name) parts.push(name);
   }
 
@@ -1248,15 +2035,8 @@ export function itemBadgeLabel(
     }
   }
 
-  return parts.join(" · ");
+  return parts.join(item.labelBreak ? "\n" : " · ");
 }
-
-/**
- * States that mean "the sensor did not answer" rather than a value. A hide
- * rule has to treat these differently from a real reading — see
- * `checkHideCondition`.
- */
-const HIDE_OUTAGE_STATES = new Set(["unavailable", "unknown"]);
 
 /**
  * Whether a hide condition — threshold or state match — is currently met.
@@ -1322,7 +2102,7 @@ export function checkHideCondition(
     const strMatch = String(stateMatch).trim().toLowerCase();
 
     // An outage counts only when it is what the user asked for.
-    if (HIDE_OUTAGE_STATES.has(strState) && !HIDE_OUTAGE_STATES.has(strMatch)) {
+    if (isSensorOutage(strState) && !isSensorOutage(strMatch)) {
       return false;
     }
 
@@ -1372,7 +2152,7 @@ export function itemHasLabel(item: {
  */
 export function labelPositionOf(item: { labelPosition?: LabelPosition }): LabelPosition {
   const v = item.labelPosition;
-  return v === "left" || v === "right" ? v : "below";
+  return v === "left" || v === "right" || v === "above" || v === "auto" ? v : "below";
 }
 
 /**
@@ -1413,6 +2193,18 @@ export function editorItemLabel(
 export function itemLabelSize(v: unknown): number {
   return Math.min(40, Math.max(8, cssNumber(v, DEFAULT_LABEL_SIZE)));
 }
+/**
+ * Resolves the label color for an item, respecting disableLabelColor,
+ * useCustomLabelColor, and any custom color set.
+ */
+export function itemLabelColor(
+  item: { disableLabelColor?: boolean; useCustomLabelColor?: boolean; labelCustomColor?: string },
+  stateColor: string | undefined
+): string | undefined {
+  if (!item.disableLabelColor) return stateColor;
+  if (!item.useCustomLabelColor) return undefined;
+  return cssColor(item.labelCustomColor) ?? undefined;
+}
 
 /** Clamp a config area `labelSize` to the same 8–40 range item labels use. */
 export function areaLabelSize(v: unknown): number {
@@ -1443,8 +2235,51 @@ export function wallThickness(v: unknown): number {
  * untouched wall keeps following the skin and an explicit thickness
  * overrides it.
  */
-export function wallStrokeStyle(thickness: unknown): string {
-  return thickness === undefined ? "" : `stroke-width:${wallThickness(thickness)};`;
+export function wallStrokeStyle(thickness: unknown, kind?: WallKind): string {
+  if (thickness === undefined) return "";
+  const weight = wallThickness(thickness);
+  return kind === "railing"
+    ? `stroke-width:${Math.round(weight * RAILING_WEIGHT * 100) / 100};`
+    : `stroke-width:${weight};`;
+}
+
+/** Shared divider style for rectangle room side walls. */
+export function dividerStrokeStyle(): string {
+  return "stroke-width:2; stroke-dasharray:2 12; opacity:0.7;";
+}
+
+/**
+ * A railing's stroke as a share of the wall weight it would otherwise have
+ * (issue #182) — thin enough to read as a barrier rather than structure next
+ * to the walls around it. The card's and the editor's `.wall.railing` rule
+ * applies the same share to a skin's weight.
+ */
+export const RAILING_WEIGHT = 0.4;
+
+/** Whether a wall is a railing rather than a full-height wall (issue #182). */
+export function isRailing(w: Pick<Wall, "kind">): boolean {
+  return w.kind === "railing";
+}
+
+const blockingWallsMemo = new WeakMap<readonly Wall[], Wall[]>();
+
+/**
+ * The walls that stand in the way of light and seal off space: all of them but
+ * the railings (issue #182).
+ *
+ * Hands back the **same array** when there are no railings, and the same
+ * filtered array for the same input after that. Both matter: the dead-space
+ * cache and `wallsLightPassesThrough`'s callers key on array identity, and this
+ * runs on every state change the card takes.
+ */
+export function wallsThatBlock(walls: readonly Wall[]): Wall[] {
+  if (!walls.some(isRailing)) return walls as Wall[];
+  let hit = blockingWallsMemo.get(walls);
+  if (!hit) {
+    hit = walls.filter((w) => !isRailing(w));
+    blockingWallsMemo.set(walls, hit);
+  }
+  return hit;
 }
 
 // ---- overlay scaling --------------------------------------------------------
@@ -1484,6 +2319,16 @@ export function wallStrokeStyle(thickness: unknown): string {
  */
 export function normalizeOverlayScale(v: unknown): OverlayScale {
   return v === "plan" ? "plan" : "fixed";
+}
+
+/** Largest supported minimum card width, shared with the editor. */
+export const MAX_OVERLAY_MIN_WIDTH = 4000;
+
+/** Zero, empty and invalid settings leave overlay scaling unrestricted. */
+export function normalizeOverlayMinWidth(v: unknown): number | undefined {
+  if (typeof v !== "number" && typeof v !== "string") return undefined;
+  const n = Number(v);
+  return Number.isFinite(n) && n > 0 ? Math.min(n, MAX_OVERLAY_MIN_WIDTH) : undefined;
 }
 
 /**
@@ -1561,6 +2406,58 @@ const DOMAIN_STATE_ICONS: Record<string, { on: string; off: string }> = {
   camera: { on: "mdi:cctv", off: "mdi:cctv-off" },
   humidifier: { on: "mdi:air-humidifier", off: "mdi:air-humidifier-off" },
   vacuum: { on: "mdi:robot-vacuum", off: "mdi:robot-vacuum-variant" },
+};
+
+/**
+ * Two media_player states differ from its plain on/off pair above (issue
+ * #206 follow-up): "paused" is on but not mid-playback, and "idle" is on
+ * with nothing loaded at all. mdi:television-play used to claim both, which
+ * reads as "playing" for a device doing neither.
+ */
+const MEDIA_PLAYER_STATE_ICONS: Record<string, string> = {
+  paused: "mdi:television-pause",
+  idle: "mdi:television",
+};
+
+/**
+ * A climate entity's icon per HVAC mode (issue #206) — its state carries the
+ * mode directly, unlike the on/off domains {@link DOMAIN_STATE_ICONS} covers,
+ * so a single on/off pair cannot say "cool" from "heat". Every mode HA's own
+ * climate.HVACMode enum defines.
+ */
+const CLIMATE_MODE_ICONS: Record<string, string> = {
+  off: "mdi:power",
+  heat: "mdi:fire",
+  cool: "mdi:snowflake",
+  heat_cool: "mdi:sun-snowflake-variant",
+  auto: "mdi:thermostat-auto",
+  dry: "mdi:water-percent",
+  fan_only: "mdi:fan",
+};
+
+/**
+ * A weather entity's icon per condition (issue #206) — again a state that
+ * carries more than on/off, and one this card had no mapping for at all: a
+ * weather item drew the bare `defaultIcon` fallback (a plain circle)
+ * whatever the sky was doing. Every condition HA's own weather integrations
+ * report (`ATTR_CONDITION_*`).
+ */
+const WEATHER_CONDITION_ICONS: Record<string, string> = {
+  "clear-night": "mdi:weather-night",
+  cloudy: "mdi:weather-cloudy",
+  exceptional: "mdi:alert-circle-outline",
+  fog: "mdi:weather-fog",
+  hail: "mdi:weather-hail",
+  lightning: "mdi:weather-lightning",
+  "lightning-rainy": "mdi:weather-lightning-rainy",
+  partlycloudy: "mdi:weather-partly-cloudy",
+  pouring: "mdi:weather-pouring",
+  rainy: "mdi:weather-rainy",
+  snowy: "mdi:weather-snowy",
+  "snowy-rainy": "mdi:weather-snowy-rainy",
+  sunny: "mdi:weather-sunny",
+  windy: "mdi:weather-windy",
+  "windy-variant": "mdi:weather-windy-variant",
 };
 
 /**
@@ -1645,6 +2542,18 @@ const ACTIVE_STATES: Record<string, ReadonlySet<string>> = {
   lock: new Set(["unlocked", "unlocking", "open", "opening"]),
   vacuum: new Set(["cleaning", "returning"]),
   camera: new Set(["recording", "streaming"]),
+  // A climate entity's state *is* its HVAC mode (issue #206) — "cool",
+  // "heat", "dry"… never the generic "on" the fallback test looks for, so
+  // every mode but the literal "off" read as off forever: the active
+  // highlight never lit, and a configured iconAnimation never played on a
+  // unit that was very much running. Every mode HA's own climate.HVACMode
+  // enum defines, off excluded.
+  climate: new Set(["auto", "cool", "dry", "fan_only", "heat", "heat_cool"]),
+  // Same trap, one domain over: a paused or idle player is still switched
+  // on, just not mid-playback, and "playing" alone left everything else
+  // reading as off. "standby" is the one state that means the device itself
+  // dropped to low power, so it stays out.
+  media_player: new Set(["on", "idle", "playing", "paused", "buffering"]),
 };
 
 /**
@@ -1655,7 +2564,7 @@ const ACTIVE_STATES: Record<string, ReadonlySet<string>> = {
  * showing locked.
  */
 export function entityIsActive(entityId: string | undefined, state: string | undefined): boolean {
-  if (!state || state === "unavailable" || state === "unknown") return false;
+  if (!state || isSensorOutage(state)) return false;
   const domain = entityId?.split(".")[0] ?? "";
   const active = ACTIVE_STATES[domain];
   return active ? active.has(state) : isEntityOn(state);
@@ -1686,19 +2595,65 @@ export function domainIconAnimation(entity: string | undefined): "spin" | "pulse
 }
 
 /**
+ * The `hvac_action` values that mean a climate entity is switched on but not
+ * moving any air or heat right now — HA's own HVACAction enum, whose other
+ * members (heating, cooling, drying, preheating, defrosting, fan) all
+ * describe work in progress.
+ */
+const CLIMATE_IDLE_ACTIONS = new Set(["idle", "off"]);
+
+/**
+ * Whether a climate entity is doing something *right now*, as opposed to
+ * merely being set to a mode (issue #235, @GhislainC). Its state is the mode
+ * the user asked for — a thermostat sitting at temperature reads "cool" all
+ * night — while `hvac_action` is what the hardware is doing about it, so a
+ * unit that has reached its setpoint reports `cool` / `idle` together.
+ *
+ * An entity that reports no `hvac_action` at all is treated as working: the
+ * attribute is optional in HA, and the alternative is to silently stop
+ * animating every integration that omits it.
+ */
+function climateIsWorking(attributes: Record<string, unknown> | undefined): boolean {
+  const action = attributes?.["hvac_action"];
+  if (typeof action !== "string") return true;
+  return !CLIMATE_IDLE_ACTIONS.has(action);
+}
+
+/**
  * Which animation an item's icon should play right now, or undefined for
  * none. Shared by card and editor. Never animates an inactive (or
  * unavailable) entity — including when the config forces "spin"/"pulse": a
  * spinning fan icon is a claim that the fan is running, so it obeys the same
  * fail-closed rule as the active highlight ({@link entityIsActive}).
+ *
+ * A climate entity extends that same claim one step further (issue #235): its
+ * mode is a *setting*, not a fact about moving air, so an idle unit holding
+ * "cool" animates nothing however `iconAnimation` is set. The badge still
+ * lights — {@link entityIsActive} is untouched, so the AC still reads as on,
+ * it just stops pretending to blow. Only the animation is gated, and only
+ * when the entity actually reports `hvac_action`.
+ *
+ * A climate entity in `fan_only` spins regardless of `iconAnimation`
+ * (issue #206 follow-up) — its own fan is what's actually running, the same
+ * physical fact that makes a `fan` domain entity spin by default, just
+ * decided from this entity's *state* rather than its domain. `none` still
+ * wins over it: that is a decision to show no animation at all, not a
+ * preference between spin and pulse for this one to override. It is gated by
+ * `hvac_action` like every other mode: a fan that has stopped is not spinning
+ * whatever the mode says.
  */
 export function resolveIconAnimation(
   item: { entity?: string; iconAnimation?: IconAnimation },
   state: string | undefined,
+  attributes?: Record<string, unknown>,
 ): "spin" | "pulse" | undefined {
   const mode = item.iconAnimation ?? "auto";
   if (mode === "none") return undefined;
   if (!entityIsActive(item.entity, state)) return undefined;
+  if (item.entity?.split(".")[0] === "climate") {
+    if (!climateIsWorking(attributes)) return undefined;
+    if (state === "fan_only") return "spin";
+  }
   if (mode === "spin" || mode === "pulse") return mode;
   return domainIconAnimation(item.entity);
 }
@@ -1746,8 +2701,28 @@ export function entityDefaultIcon(
   entityId: string,
   deviceClass: string | undefined,
   on: boolean,
+  state?: string,
 ): string | undefined {
   const domain = entityId.split(".")[0];
+  // Climate and weather carry more than on/off in their state (issue #206):
+  // a climate's state is its HVAC mode, and a weather entity's is its
+  // condition, so a single on/off pair — even a correct one — can only ever
+  // say two things about a domain with five or fifteen. Checked ahead of
+  // the plain on/off table below, and falling back to it (or, for weather,
+  // to state === undefined too) covers a state this card doesn't recognise
+  // rather than drawing nothing.
+  if (domain === "climate")
+    return CLIMATE_MODE_ICONS[state ?? ""] ?? (on ? "mdi:thermostat" : "mdi:power");
+  if (domain === "weather") return WEATHER_CONDITION_ICONS[state ?? ""] ?? "mdi:weather-cloudy";
+  // paused and idle are both "on" by entityIsActive's own rule (issue #206
+  // follow-up) — correctly so — but the play glyph the on/off pair below
+  // would give both reads as "playing" for a device doing neither. Checked
+  // ahead of that pair; every other active state (playing, buffering, the
+  // literal "on") still falls through to it.
+  if (domain === "media_player" && state) {
+    const stateIcon = MEDIA_PLAYER_STATE_ICONS[state];
+    if (stateIcon) return stateIcon;
+  }
   // These domains carry their meaning in the domain, not a device class, so the
   // device-class guard below would skip them entirely.
   const byDomain = DOMAIN_STATE_ICONS[domain];
@@ -1827,6 +2802,7 @@ export function resolveItemIcon(
       item.entity,
       st?.attributes?.device_class as string | undefined,
       entityIsActive(item.entity, st?.state),
+      st?.state,
     ) ?? defaultIcon(item.kind)
   );
 }
@@ -1856,9 +2832,130 @@ export function badgeContentOf(item: {
   badgeContent?: BadgeContent;
   showIcon?: boolean;
 }): BadgeContent {
-  if (item.badgeContent === "icon" || item.badgeContent === "value" || item.badgeContent === "none")
-    return item.badgeContent;
+  const v = item.badgeContent;
+  if (v === "icon" || v === "value" || v === "picture" || v === "none") return v;
   return item.showIcon === false ? "none" : "icon";
+}
+
+/** The range a `fill: true` badge reads against (issue #421): a percentage. */
+export const DEFAULT_FILL_MIN = 0;
+export const DEFAULT_FILL_MAX = 100;
+
+/**
+ * The range an item's badge fills over, or `undefined` when it does not fill
+ * (issue #421). `true` is the percentage range; an object overrides either end.
+ * A non-finite end falls back to its default rather than poisoning the maths.
+ */
+export function badgeFillRange(fill: boolean | BadgeFill | undefined): { min: number; max: number } | undefined {
+  if (!fill) return undefined;
+  const o = fill === true ? {} : fill;
+  const min = typeof o.min === "number" && Number.isFinite(o.min) ? o.min : DEFAULT_FILL_MIN;
+  const max = typeof o.max === "number" && Number.isFinite(o.max) ? o.max : DEFAULT_FILL_MAX;
+  return { min, max };
+}
+
+/**
+ * How full a device's icon is drawn, 0 to 1, or `undefined` for the plain icon
+ * (issue #421). `raw` is {@link itemRawValue}, the reading the colour rules
+ * already judge, so a drop that turns red above 70 % is also 70 % full.
+ *
+ * Anything that is not a number answers `undefined`: an offline sensor must
+ * not be drawn as an empty one, which would say "0 %" where the truth is "no
+ * reading". A range given the wrong way round (`min` above `max`) fills as the
+ * reading falls, which is what a battery-style "remaining" sensor wants; equal
+ * ends fill completely at or past them and not at all below.
+ */
+export function badgeFillFraction(
+  item: { fill?: boolean | BadgeFill; badgeContent?: BadgeContent; showIcon?: boolean },
+  raw: unknown,
+): number | undefined {
+  const range = badgeFillRange(item.fill);
+  if (!range || badgeContentOf(item) !== "icon") return undefined;
+  const n = typeof raw === "number" ? raw : typeof raw === "string" && raw.trim() !== "" ? Number(raw) : NaN;
+  if (!Number.isFinite(n)) return undefined;
+  const { min, max } = range;
+  if (min === max) return n >= max ? 1 : 0;
+  return Math.min(1, Math.max(0, (n - min) / (max - min)));
+}
+
+/**
+ * How far down the icon box the fill's clip starts, as a percentage, for a
+ * fraction from {@link badgeFillFraction}. Material Design icons are drawn on a
+ * 24-unit grid inside a 2-unit margin, so the glyph spans 2–22 of the box, not
+ * all of it: mapping onto that span puts 50 % at the glyph's middle rather
+ * than a little low, and makes 0 % and 100 % look empty and full rather than
+ * nearly so.
+ */
+export function badgeFillClipTop(fraction: number): number {
+  const f = Math.min(1, Math.max(0, fraction));
+  return Math.round(((2 + 20 * (1 - f)) / 24) * 10000) / 100;
+}
+
+/**
+ * The glyph of a filling badge (issue #421), shared by the card and the editor
+ * canvas so the preview cannot disagree with the plan: the icon twice, a dim
+ * copy for the empty part and a full one clipped to the reading. Both take
+ * the badge's ink, so every rule that recolours a badge carries the fill too.
+ *
+ * The icon size is set on each copy, not the wrapper: both stylesheets give
+ * `ha-icon` its own `--mdc-icon-size`, which beats an inherited one. The
+ * wrapper is pinned to the icon box so the clip's percentages are of the box.
+ *
+ * Only a pulse is passed on. A spin would turn the clip with the glyph and
+ * pour the level round the badge, so a filling icon holds still instead.
+ */
+export function renderBadgeFill(
+  icon: string,
+  fraction: number,
+  iconSize: string,
+  anim: string | undefined,
+): TemplateResult {
+  const top = badgeFillClipTop(fraction);
+  const pct = Math.round(fraction * 100);
+  return html`<span
+    class="badge-fill ${anim === "pulse" ? "anim-pulse" : ""}"
+    data-fill=${pct}
+    style="position:relative;display:inline-flex;width:${iconSize};height:${iconSize};line-height:0;"
+  >
+    <ha-icon icon=${icon} style="--mdc-icon-size:${iconSize};opacity:0.35;"></ha-icon>
+    <ha-icon
+      class="badge-fill-level"
+      icon=${icon}
+      style="--mdc-icon-size:${iconSize};position:absolute;inset:0;clip-path:inset(${top}% 0 0 0);"
+    ></ha-icon>
+  </span>`;
+}
+
+/**
+ * The image a `badgeContent: "picture"` badge draws (issue #420), or
+ * `undefined` for "draw the icon instead". One function so the card and the
+ * editor canvas agree on when a face replaces the glyph.
+ *
+ * The item's own {@link FloorItem.picture} wins, else the entity's
+ * `entity_picture` — a person's profile photo, but also a media player's
+ * artwork or a camera still, so this is not limited to presence domains.
+ *
+ * An offline device gets its icon back even if it has a picture: the offline
+ * marking (issue #162) says "we have no reading", and a smiling face would
+ * say the opposite. That covers an entity gone from `hass` too.
+ *
+ * `entity_picture` is usually a bare path (`/api/image/serve/…`), so paths are
+ * passed through `hassUrl` when the frontend provides one, exactly as HA's own
+ * badges do. Inside a dashboard that is the same origin anyway; the raw path
+ * is the fallback.
+ */
+export function badgePictureOf(
+  item: { badgeContent?: BadgeContent; showIcon?: boolean; entity?: string; picture?: string },
+  st: { state: string; attributes?: Record<string, unknown> } | undefined,
+  hassUrl?: (path: string) => string,
+): string | undefined {
+  if (badgeContentOf(item) !== "picture") return undefined;
+  if (itemIsOffline(item, st?.state)) return undefined;
+  const own = typeof item.picture === "string" ? item.picture.trim() : "";
+  const attr = st?.attributes?.entity_picture;
+  const url = own || (typeof attr === "string" ? attr.trim() : "");
+  if (!url) return undefined;
+  return hassUrl && url.startsWith("/") && !url.startsWith("//") ? hassUrl(url) : url;
 }
 
 /**
@@ -1877,7 +2974,7 @@ export function pressEffectOf(c: { pressEffect?: PressEffect }): PressEffect {
 }
 
 /**
- * Which floor a piece of furniture's click leads to (issue #121), or
+ * Which floor a piece of furniture's click leads to (issues #121, #327), or
  * `undefined` when it leads nowhere.
  *
  * `floors` is bottom-to-top, so `up` is the next entry and `down` the
@@ -1889,17 +2986,43 @@ export function pressEffectOf(c: { pressEffect?: PressEffect }): PressEffect {
  * Deliberately not wrapping. A plan's floors are a building, and the top of a
  * building is not above the basement — a stair click that teleported you from
  * the loft to the cellar would be a bug report, not a feature.
+ * Direct destinations may skip floors. Main follows the configured default,
+ * and an explicit id survives renaming or reordering the floors.
  */
 export function furnitureFloorTarget(
   f: Pick<Furniture, "goToFloor">,
   floors: readonly { id: string }[],
   activeFloorId: string | undefined,
+  defaultFloor?: string,
 ): string | undefined {
-  if (f.goToFloor !== "up" && f.goToFloor !== "down") return undefined;
   const i = floors.findIndex((x) => x.id === activeFloorId);
   if (i < 0) return undefined;
-  const next = floors[i + (f.goToFloor === "up" ? 1 : -1)];
-  return next?.id;
+  const target = f.goToFloor;
+  let next: { id: string } | undefined;
+  if (target && typeof target === "object") {
+    next = floors.find((x) => x.id === target.floor);
+  } else {
+    switch (target) {
+      case "up": next = floors[i + 1]; break;
+      case "down": next = floors[i - 1]; break;
+      case "top": next = floors[floors.length - 1]; break;
+      case "bottom": next = floors[0]; break;
+      case "main": next = floors.find((x) => x.id === defaultFloor) ?? floors[0]; break;
+    }
+  }
+  return next && next.id !== activeFloorId ? next.id : undefined;
+}
+
+/**
+ * The floor a `?floor=` URL value names: by id, else by `haFloor`, which reads
+ * better in a link than a generated id.
+ */
+export function floorFromUrl(
+  floors: readonly { id: string; haFloor?: string }[],
+  value: string | null | undefined,
+): string | undefined {
+  if (!value) return undefined;
+  return (floors.find((f) => f.id === value) ?? floors.find((f) => f.haFloor === value))?.id;
 }
 
 /**
@@ -1955,6 +3078,34 @@ const DOMAIN_BADGE_READING: Record<string, { attribute: string; unit: string }> 
   humidifier: { attribute: "current_humidity", unit: "%" },
 };
 
+/**
+ * Attributes the badge cannot print as the number on the wire, keyed by the
+ * domain of the entity being read. A light's `brightness` is 0-255, and HA's
+ * own attribute formatter, the one a label reads through, words it as
+ * `Math.round((value / 255) * 100)` with a `%`. The badge deliberately skips
+ * that formatter ({@link badgeValue}: display precision and full units do not
+ * fit in a circle), so it has to apply the conversion itself: the same reading
+ * must not read "50%" in a label and "128" in a badge (issue #359).
+ *
+ * Entries are conversions HA itself defines for that domain's attribute,
+ * nothing invented here, but the table covers only what has been added so
+ * far, not every conversion HA defines. A `brightness` reading off any other
+ * domain stays raw.
+ */
+const DOMAIN_ATTRIBUTE_BADGE_TEXT: Record<string, Record<string, (n: number) => string>> = {
+  light: {
+    brightness: (n) => `${Math.round((n / 255) * 100)}%`,
+  },
+};
+
+/**
+ * One attribute's badge text under its own domain's conversion, or undefined
+ * when the attribute has none and the number is printed as it stands.
+ */
+function attributeBadgeText(entity: string, attribute: string, n: number): string | undefined {
+  return DOMAIN_ATTRIBUTE_BADGE_TEXT[entity.split(".")[0]]?.[attribute]?.(n);
+}
+
 /** A finite number from a state/attribute value, or undefined. Booleans and blanks are not readings. */
 function numericReading(raw: unknown): number | undefined {
   if (raw == null || typeof raw === "boolean") return undefined;
@@ -1995,10 +3146,66 @@ function scaleUnit(n: number, unit: string): { n: number; unit: string } {
   return { n, unit };
 }
 
-/** A reading and its own unit, compacted and scaled for the badge. */
-function formatReading(n: number, rawUnit: unknown): string {
-  const scaled = scaleUnit(n, compactUnit(rawUnit));
-  return compactNumber(scaled.n) + scaled.unit;
+/**
+ * The most decimals a badge prints. Three already makes `18.375°` a five-digit
+ * reading, the widest a default badge holds legibly; a registry precision past
+ * this is capped rather than shrinking the number into a smudge.
+ */
+const MAX_BADGE_DECIMALS = 3;
+
+/**
+ * How many decimals {@link FloorItem.badgeDecimals} asks for (issue #452):
+ * a whole number 0..3, `"auto"`, or undefined for "round as always". Anything
+ * else — a string "1" from hand-written YAML, 1.5, a negative — counts as
+ * unset, so a typo leaves the badge as it was rather than doing something odd.
+ * Exported so the editor's dropdown opens on the same reading of it.
+ */
+export function badgeDecimalsOf(v: unknown): number | "auto" | undefined {
+  if (v === "auto") return "auto";
+  return typeof v === "number" && Number.isInteger(v) && v >= 0 && v <= MAX_BADGE_DECIMALS ? v : undefined;
+}
+
+/**
+ * The entity's display precision as the registry exposes it, capped for the
+ * badge, or undefined when HA has none for it (the user never set one and the
+ * integration suggests none).
+ */
+function registryPrecision(hass: RenderHass, entity: string): number | undefined {
+  const p = hass.entities?.[entity]?.display_precision;
+  return typeof p === "number" && Number.isInteger(p) && p >= 0 ? Math.min(p, MAX_BADGE_DECIMALS) : undefined;
+}
+
+/**
+ * A badge number to `decimals` places, or rounded the default way when that is
+ * undefined. `toFixed` keeps trailing zeros, so a forced one decimal reads
+ * `18.0°` — the same as HA shows a 0.1-precision sensor at 18. A reading that
+ * rounds to zero loses its sign: `-0.0°` is not a temperature anyone has.
+ */
+function badgeNumber(n: number, decimals: number | undefined): string {
+  if (decimals === undefined) return compactNumber(n);
+  const s = n.toFixed(decimals);
+  return Number(s) === 0 ? (0).toFixed(decimals) : s;
+}
+
+/**
+ * A reading and its own unit, compacted and scaled for the badge.
+ *
+ * `decimals` is the forced count, applied to the number as shown (after W→kW);
+ * `precision` is the entity's registry display precision, which describes the
+ * number in the entity's *own* unit — so it is used only when no scaling
+ * happened: a 0-precision watt sensor at 1240 W would otherwise read `1kW`,
+ * losing what the default `1.2kW` shows.
+ */
+function formatReading(
+  n: number,
+  rawUnit: unknown,
+  decimals?: number,
+  precision?: number,
+): string {
+  const unit = compactUnit(rawUnit);
+  const scaled = scaleUnit(n, unit);
+  const places = decimals ?? (scaled.unit === unit ? precision : undefined);
+  return badgeNumber(scaled.n, places) + scaled.unit;
 }
 
 /**
@@ -2024,6 +3231,8 @@ function formatReading(n: number, rawUnit: unknown): string {
  * Deliberately *not* routed through `hass.formatEntityState`: that applies the
  * user's display precision and the full unit ("21.5 °C"), which is exactly what
  * does not fit in a badge. This is the one place reading `state` raw is correct.
+ * The precision alone can be asked for with {@link FloorItem.badgeDecimals}
+ * (issue #452), which keeps the compact unit: `18.4°`, not `18.4 °C`.
  */
 export function badgeValue(
   hass: RenderHass | undefined,
@@ -2040,6 +3249,7 @@ export interface BadgeReadingItem {
   secondaryAttribute?: string;
   readings?: ItemReading[];
   badgeEntity?: BadgeEntity;
+  badgeDecimals?: BadgeDecimals;
 }
 
 /** What a badge is showing, and which of the device's readings it came from. */
@@ -2092,24 +3302,41 @@ export function badgeReading(
   // about which entity a reading comes from.
   const readings = itemReadings(item);
 
+  // Decimals (issue #452). A number applies to every reading alike; "auto"
+  // asks the entity registry, which describes an entity's *state* only, so
+  // attribute readings — the domain default among them — keep today's
+  // rounding under it. Unset is today's rounding everywhere.
+  const setting = badgeDecimalsOf(item.badgeDecimals);
+  const forced = typeof setting === "number" ? setting : undefined;
+  const precisionOf = (entity: string): number | undefined =>
+    setting === "auto" ? registryPrecision(hass, entity) : undefined;
+
   const primary = (): string | undefined => {
     const st = hass.states[item.entity as string];
     const attrs = st?.attributes as Record<string, unknown> | undefined;
-    const reading = DOMAIN_BADGE_READING[(item.entity as string).split(".")[0]];
+    const entity = item.entity as string;
+    const reading = DOMAIN_BADGE_READING[entity.split(".")[0]];
     if (item.attribute) {
       const n = numericReading(attrs?.[item.attribute]);
       // A unit only when we know it belongs to *this* attribute:
       // `unit_of_measurement` describes the state, not an arbitrary attribute,
       // so borrowing it here would label a battery percentage "°C".
-      if (n !== undefined)
-        return compactNumber(n) + (item.attribute === reading?.attribute ? reading.unit : "");
+      if (n !== undefined) {
+        // A domain-worded attribute (a light's brightness) brings its own
+        // text, unit included; only the rest borrow a unit from the table.
+        const worded = attributeBadgeText(entity, item.attribute, n);
+        if (worded !== undefined) return worded;
+        return badgeNumber(n, forced) + (item.attribute === reading?.attribute ? reading.unit : "");
+      }
     }
     if (reading) {
       const n = numericReading(attrs?.[reading.attribute]);
-      if (n !== undefined) return compactNumber(n) + reading.unit;
+      if (n !== undefined) return badgeNumber(n, forced) + reading.unit;
     }
     const own = numericReading(st?.state);
-    return own === undefined ? undefined : formatReading(own, attrs?.unit_of_measurement);
+    return own === undefined
+      ? undefined
+      : formatReading(own, attrs?.unit_of_measurement, forced, precisionOf(entity));
   };
 
   /** The numeric value of one reading in the pool, or undefined. */
@@ -2122,10 +3349,15 @@ export function badgeReading(
     const attrs = st?.attributes as Record<string, unknown> | undefined;
     if (r.attribute) {
       const n = numericReading(attrs?.[r.attribute]);
-      return n === undefined ? undefined : compactNumber(n);
+      if (n === undefined) return undefined;
+      // Same domain wording as the configured attribute above, so a brightness
+      // reading in the pool (the issue's config) reads percent too.
+      return attributeBadgeText(entity, r.attribute, n) ?? badgeNumber(n, forced);
     }
     const n = numericReading(st?.state);
-    return n === undefined ? undefined : formatReading(n, attrs?.unit_of_measurement);
+    return n === undefined
+      ? undefined
+      : formatReading(n, attrs?.unit_of_measurement, forced, precisionOf(entity));
   };
 
   // An explicit choice reads that entity and stops. Falling through to another
@@ -2230,11 +3462,71 @@ export function kindFromEntity(entity: string): ItemKind {
 }
 
 /**
- * How an opening moves — `swing` (hinged door / casement window) or `slide`
- * (panels travelling along the wall). Defaults to `swing`.
+ * The proportion a skylight's second side takes when it is not stated — the
+ * upright portrait shape of an ordinary roof window, rather than a square.
  */
-export function openingMotion(o: Opening): "swing" | "slide" | "roll" {
+export const SKYLIGHT_WIDTH_RATIO = 0.62;
+
+/**
+ * A skylight's second plan dimension, across its {@link Opening.length} — see
+ * {@link Opening.width}.
+ *
+ * Bounded below rather than merely coerced. This is a rectangle's side and it
+ * ends up in a polygon's coordinates and in a gradient's scale, and both of
+ * those go strange at zero: a patch of light with no width is invisible, which
+ * on screen is indistinguishable from the skylight not working. Anything a
+ * plan can hand it that is not a usable number falls back to the default
+ * proportion, the way a missing one does.
+ *
+ * Answers 0 for a door or a window, which have no such side. Callers that
+ * would divide by it are all skylight-only, but a caller that asks anyway
+ * gets an honest "there isn't one" rather than a proportion of the length.
+ */
+export function skylightWidth(o: Pick<Opening, "type" | "length" | "width">): number {
+  if (!openingIsSkylight(o)) return 0;
+  const fallback = Math.abs(o.length) * SKYLIGHT_WIDTH_RATIO;
+  const raw = o.width;
+  if (typeof raw !== "number" || !Number.isFinite(raw) || raw <= 0) return Math.max(1, fallback);
+  return Math.max(1, raw);
+}
+
+/**
+ * How an opening moves — `swing` (hinged door / casement window), `slide`
+ * (panels travelling along the wall), `roll` (a curtain leaving the floor
+ * plane), `fixed` (issue #218: it does not) or `awning` (issue #272: hinged at
+ * the head, swung out at the sill). Defaults to `swing`.
+ *
+ * A **skylight** is an `awning` and cannot be told otherwise: a roof window is
+ * hinged at its head and swings out of the plan, which is what `awning`
+ * already means, and none of the other four describe anything a hole in a
+ * ceiling does. Pinning it here rather than defaulting it is what keeps the
+ * rest of the file from having to ask twice — the clear-fraction arithmetic,
+ * the sash count and the leaf count all read the motion, and a skylight that
+ * had inherited the `swing` default would have arrived at each of them
+ * carrying a hinge jamb and a quarter-circle arc across the floor.
+ */
+export function openingMotion(
+  o: Pick<Opening, "motion" | "type">,
+): "swing" | "slide" | "roll" | "fixed" | "awning" {
+  if (openingIsSkylight(o)) return "awning";
   return o.motion ?? "swing";
+}
+
+/**
+ * How much of a single-sash opening its sash covers, 0..1 (issue #218).
+ * Clamped, and 1 for everything that has no leftover pane to speak of: a
+ * double sash splits the opening between its two leaves, and sliders and
+ * roll-ups have panel arithmetic of their own.
+ *
+ * A `sashSpan` of 0 would be a window with no opening part, which is what
+ * `motion: "fixed"` says properly — so it clamps to the smallest sash that
+ * still draws rather than silently becoming a fixed pane.
+ */
+export function openingSashSpan(o: Opening): number {
+  if (openingMotion(o) !== "swing" || openingSash(o) !== "single") return 1;
+  const raw = o.sashSpan;
+  if (typeof raw !== "number" || !Number.isFinite(raw)) return 1;
+  return Math.max(MIN_SASH_SPAN, Math.min(1, raw));
 }
 
 /**
@@ -2249,8 +3541,12 @@ export function openingMotion(o: Opening): "swing" | "slide" | "roll" {
  * but the intent is the same either way: "the opposite of what this would
  * otherwise draw." A swing door marked `invert: true` and left unbound draws
  * shut; an unbound window marked the same way draws open.
+ *
+ * A passage is open and `invert` does not reach it: there is nothing in the
+ * gap that could be drawn shut (issue #309).
  */
 export function openingDefaultOpen(o: Opening): boolean {
+  if (openingIsPassage(o)) return true;
   const natural = o.type === "door" && openingMotion(o) === "swing";
   return o.invert ? !natural : natural;
 }
@@ -2300,9 +3596,10 @@ export function sliderStyleHasTwoLeaves(style: SliderStyle): boolean {
  * - a **two-panel slider** (issue #145), by {@link sliderStyleHasTwoLeaves}.
  *
  * A single-leaf swing door does not: there is nothing to split. Nor does a
- * roll-up, whose curtain is one piece.
+ * roll-up, whose curtain is one piece, or a passage, which has no leaf at all.
  */
 export function openingHasTwoLeaves(o: Opening): boolean {
+  if (openingIsPassage(o)) return false;
   return openingMotion(o) === "swing"
     ? openingSash(o) === "double"
     : sliderStyleHasTwoLeaves(sliderStyleOf(o));
@@ -2427,6 +3724,35 @@ export function openingFromDeviceClass(deviceClass: string | undefined): {
   };
 }
 
+/**
+ * What binding `entity` to an opening should change about the opening itself —
+ * {@link openingFromDeviceClass}, except where the author has already answered.
+ *
+ * The exception is the skylight, and it is not a refinement: without it,
+ * binding the entity is what **deletes** the roof light. Home Assistant has no
+ * roof-window device class, so a velux is bound to a `cover` with
+ * `device_class: window` — the very class that infers `type: "window"`. The
+ * skylight then turns back into a wall opening, snaps to nothing, keeps its
+ * `width` as dead YAML, and the patch of sun on the floor disappears. The type
+ * was chosen by hand; a guess must not overrule one.
+ *
+ * Its own exported function rather than a condition inside the editor's entity
+ * handler, which is where it lived and where nothing could reach it. A guard
+ * against silently destroying an element is worth being able to test.
+ */
+export function openingDeviceClassPatch(
+  o: Pick<Opening, "type">,
+  deviceClass: string | undefined,
+): { type?: Opening["type"]; motion?: "slide" | "roll" | undefined } {
+  if (!deviceClass) return {};
+  if (openingIsSkylight(o)) return {};
+  // Same for a passage (issue #309): whatever is bound to it — a motion
+  // sensor in the doorway, say — did not make it a door, and a guess that
+  // turned it into one would hang a leaf back in a gap drawn empty on purpose.
+  if (openingIsPassage(o)) return {};
+  return openingFromDeviceClass(deviceClass);
+}
+
 /** Cover feature bits: OPEN = 1, CLOSE = 2 (a cover with either can be toggled). */
 const COVER_OPEN_CLOSE = 0b11;
 
@@ -2523,11 +3849,7 @@ export function openingActionForGesture(
  * What a gesture on a room resolves to (issue #181), or `undefined` for
  * "nothing configured".
  *
- * Tap is the one with a prior claim: an area has zoomed to itself on tap since
- * zooming existed, and plans rely on it. So this answers only for *configured*
- * actions, and the card falls back to the zoom when tap resolves to nothing —
- * which keeps every existing plan behaving exactly as it did, and leaves hold
- * and double-tap free for a room that wants both.
+ * Zoom is a fallback, so even an explicit "none" replaces it.
  *
  * The action's own `entity` wins, else the area's. A room bound to a presence
  * sensor can therefore say `tap_action: { action: toggle }` and mean it,
@@ -2541,6 +3863,96 @@ export function areaActionForGesture(
     gesture === "tap" ? a.tap_action : gesture === "hold" ? a.hold_action : a.double_tap_action;
   if (!configured) return undefined;
   return { entity: configured.entity ?? a.entity, config: configured };
+}
+
+/** The room's zoom gesture, unless disabled or claimed by a Lovelace action. */
+export function areaZoomGesture(a: Area) {
+  const gesture = a.zoomGesture ?? "tap";
+  return gesture === "none" || areaActionForGesture(a, gesture) ? undefined : gesture;
+}
+
+/**
+ * What a gesture on a piece of furniture should do (issue #284), or
+ * `undefined` for "whatever it did before actions existed".
+ *
+ * The mirror of {@link areaActionForGesture}, and deliberately so: a room's tap
+ * falls back to its zoom, a piece's falls back to its {@link
+ * Furniture.goToFloor}. Returning `undefined` rather than synthesising the
+ * fallback keeps that decision with the caller, which is the only place that
+ * knows whether a floor in that direction actually exists.
+ */
+export function furnitureActionForGesture(
+  f: Pick<Furniture, "entity" | "tap_action" | "hold_action" | "double_tap_action">,
+  gesture: "tap" | "hold" | "double_tap",
+): { entity?: string; config: ActionConfig } | undefined {
+  const configured =
+    gesture === "tap" ? f.tap_action : gesture === "hold" ? f.hold_action : f.double_tap_action;
+  if (!configured) return undefined;
+  return { entity: configured.entity ?? f.entity, config: configured };
+}
+
+/**
+ * What to call a piece of furniture out loud.
+ *
+ * A piece that answers gestures is a button, and `renderFurniture` contributes
+ * paths and nothing else — so unless the floor-change tooltip happens to be
+ * naming it, a screen reader is handed a button with no name at all.
+ *
+ * The entity the gesture will actually act on is the most useful thing to call
+ * it — which is the action's own `entity` where it names one, not the piece's:
+ * a shelf drawn as a plain box whose `tap_action` points at the light on it is
+ * "Shelf light", and calling it "box" would name the drawing instead of the
+ * thing the button does. Failing that the symbol it is drawn as, because that
+ * is what everyone else is looking at. Ids are hyphenated (`double-bed`),
+ * which is not how anything should be read aloud.
+ *
+ * Gestures can disagree about their target, and then there is no right answer,
+ * only a predictable one: tap, then hold, then double-tap — named after the
+ * gesture people reach for first. Only gestures that could actually run are
+ * considered, and only the kinds that act on an entity: an unusable
+ * `more-info` with nothing to show must not win over a working hold, and a
+ * `navigate` acts on a path rather than on anything nameable.
+ *
+ * The piece's own `entity` is still the fallback, whatever its gestures do. It
+ * is what the drawing is bound to — the plant's soil sensor, the shelf's light
+ * — so it names the *thing*, which is the right answer for a button whose
+ * action has no subject of its own.
+ *
+ * Failing both, the symbol — by the name its own definition carries, not by
+ * its id. The ids are written for configs, not for reading aloud
+ * (`cornerShowerCurved`), and the catalogue already holds the words for them
+ * ("curved corner shower"), user-contributed symbols included. Only an id
+ * nothing in the catalogue answers to falls back to unpicking the id itself.
+ */
+export function furnitureAccessibleName(
+  f: Pick<Furniture, "type" | "entity" | "tap_action" | "hold_action" | "double_tap_action">,
+  hass?: RenderHass,
+  catalog: SymbolCatalog = BUILTIN_SYMBOLS,
+): string {
+  const target =
+    (["tap", "hold", "double_tap"] as const)
+      .map((g) => furnitureActionForGesture(f, g))
+      .map((p) => (p ? actionTargetEntity({ entity: p.entity }, p.config) : undefined))
+      .find((e) => e) ?? f.entity;
+  return (
+    entityNameText(hass, target) || target || findSymbol(catalog, f.type)?.name || humanSymbolId(f.type) || "Furniture"
+  );
+}
+
+/**
+ * An unknown symbol id, said as close to English as an id can be got.
+ *
+ * Only for a `type` the catalogue has no definition for — a symbol from a
+ * config that has since been removed, or a typo. Separators become spaces and
+ * camelCase is split at the hump, because `fishTank` read out verbatim is not
+ * a name.
+ */
+function humanSymbolId(type: unknown): string {
+  return String(type ?? "")
+    .replace(/[-_]+/g, " ")
+    .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
+    .toLowerCase()
+    .trim();
 }
 
 /**
@@ -2572,15 +3984,6 @@ export function openingIsPressable(
   return (["tap", "hold", "double_tap"] as const).some((g) =>
     hasAction(openingActionForGesture(o, g, featuresOf)?.config),
   );
-}
-
-/**
- * A sensor-outage state — we have no reliable reading, so callers must fail
- * **closed** and, crucially, never let `invert` flip an outage into "open"
- * (matches {@link trackerPresenceDetected}).
- */
-function isSensorOutage(state: string | undefined): boolean {
-  return state === "unavailable" || state === "unknown";
 }
 
 /**
@@ -2689,7 +4092,131 @@ export function openingIsActive(
   state: { state: string; attributes?: Record<string, unknown> } | undefined,
 ): boolean {
   if (!o.entity || !state || isSensorOutage(state.state)) return false;
+  // A handle sensor's `tilted` is open, just not swung (issue #409).
+  if (state.state === "tilted" && openingCanTilt(o)) return true;
   return openingInMotion(state.state) || resolveOpeningAmount(o, state) > 0;
+}
+
+/**
+ * A tilted sash seen from above (issue #409): its head leaning in over the
+ * room on the side the casement opens to, and the dashed V of the tilt
+ * symbol, from the jambs at the hinged sill up to the middle of the head. The leaf itself stays shut on the
+ * wall line, which is what tells tilted from swung at a glance. `width` is
+ * the first leaf's, hinged at the −x jamb like everything else here.
+ */
+function tiltMark(
+  o: Opening,
+  tilt: number | undefined,
+  width: number,
+  half: number,
+  tone: string,
+): SVGTemplateResult | typeof nothing {
+  const t = o.type === "window" ? Math.max(0, Math.min(1, cssNumber(tilt, 0))) : 0;
+  if (t <= 0) return nothing;
+  // Deeper than a real tilt, which is a hand's width: drawn true it would be
+  // a hairline beside the wall at any card size.
+  const depth = Math.min(width * 0.22, 26) * t;
+  const x0 = -half;
+  const x1 = -half + width;
+  const mid = (x0 + x1) / 2;
+  // Faded in over the first part of the lean only, so a partial tilt reads
+  // as a shallower lean rather than a fainter one.
+  return svg`<g class="fp-tilt" style="opacity:${Math.min(1, t * 4)};">
+      <line x1=${x0} y1=${-depth} x2=${x1} y2=${-depth}
+            stroke-width="2" stroke-linecap="round" style="stroke:${tone};" />
+      <polyline points="${x0},0 ${mid},${-depth} ${x1},0"
+                fill="none" stroke-width="1.5" stroke-dasharray="4 3"
+                style="stroke:${tone};" />
+    </g>`;
+}
+
+/** Degrees at or above which an angle sensor reads a sash as tilted (issue #409). */
+export const DEFAULT_TILT_THRESHOLD = 2;
+
+/**
+ * Degrees at which an angle sensor reads a sash as fully tilted (issue #409):
+ * what the reporter's Shelly BLU Door/Window reads against the tilt stop.
+ */
+export const DEFAULT_TILT_FULL = 5;
+
+/**
+ * How much of its gap a tilted sash clears for the light layers (issue #409):
+ * a hand's width at the head of the window, not the opening.
+ */
+export const TILT_CLEAR_FRACTION = 0.1;
+
+/**
+ * Whether an opening can tilt (issue #409): a hinged window. A door, a slider,
+ * a top-hung window and a roof light all move some other way.
+ */
+export function openingCanTilt(o: Pick<Opening, "type" | "motion">): boolean {
+  return o.type === "window" && openingMotion(o) === "swing";
+}
+
+/**
+ * How far a tilt sensor's state says the sash leans, 0..1. A number is an
+ * angle in degrees, either way round: nothing below `threshold`, then in
+ * proportion up to fully tilted at `full`. Anything else is an on/off reading,
+ * all or nothing. An outage is never tilted.
+ */
+export function tiltLean(
+  state: string | undefined,
+  threshold = DEFAULT_TILT_THRESHOLD,
+  full = DEFAULT_TILT_FULL,
+): number {
+  if (state === undefined || isSensorOutage(state)) return 0;
+  const deg = state.trim() === "" ? NaN : Math.abs(Number(state));
+  if (Number.isFinite(deg)) return deg < threshold ? 0 : Math.min(1, deg / Math.max(full, threshold));
+  return state === "on" || state === "open" || state === "tilted" ? 1 : 0;
+}
+
+/** Whether a tilt sensor's state says tilted at all. See {@link tiltLean}. */
+export function tiltReading(state: string | undefined, threshold = DEFAULT_TILT_THRESHOLD): boolean {
+  return tiltLean(state, threshold) > 0;
+}
+
+/**
+ * Whether a window is tilted rather than shut or swung open (issue #409).
+ *
+ * The open contact has the first word. Shut is shut, whatever the tilt sensor
+ * says, because a sash cannot lean in from a closed frame and an angle sensor
+ * can drift; an outage on it fails closed like every other opening. A handle
+ * sensor that reports `tilted` itself needs nothing else. Otherwise the
+ * contact reads open, and {@link Opening.tiltEntity} decides between tilted
+ * and swung. A window with a tilt sensor and no contact is shut until it tilts.
+ */
+export function resolveOpeningTilted(
+  o: Opening,
+  state: { state: string; attributes?: Record<string, unknown> } | undefined,
+  tiltState: { state: string } | undefined,
+): boolean {
+  return resolveOpeningTilt(o, state, tiltState) > 0;
+}
+
+/**
+ * How far a window is tilted, 0..1, on the rules of {@link
+ * resolveOpeningTilted}: an angle sensor leans it in proportion, up to
+ * {@link Opening.tiltFull}; a contact or a handle's `tilted` leans it fully.
+ */
+export function resolveOpeningTilt(
+  o: Opening,
+  state: { state: string; attributes?: Record<string, unknown> } | undefined,
+  tiltState: { state: string } | undefined,
+): number {
+  if (!openingCanTilt(o)) return 0;
+  if (o.entity) {
+    if (!state || isSensorOutage(state.state)) return 0;
+    if (state.state === "tilted") return 1;
+    if (resolveOpeningAmount(o, state) === 0) return 0;
+  }
+  if (!o.tiltEntity) return 0;
+  const positive = (v: number | undefined, d: number) =>
+    typeof v === "number" && Number.isFinite(v) && v > 0 ? v : d;
+  return tiltLean(
+    tiltState?.state,
+    positive(o.tiltThreshold, DEFAULT_TILT_THRESHOLD),
+    positive(o.tiltFull, DEFAULT_TILT_FULL),
+  );
 }
 
 /**
@@ -2712,6 +4239,53 @@ function rollCurtain(length: number, tone: string, amt: number): SVGTemplateResu
   return svg`<g class="fp-roll-curtain" style="transform:scaleY(${1 - amt});">
       <rect x=${-half} y=${-bandT / 2} width=${length} height=${bandT}
             style="fill:${tone};" />
+      ${ticks}
+    </g>`;
+}
+
+/**
+ * A skylight's blind, drawn over the aperture (issue #285).
+ *
+ * The one shutter you see face-on. Every other one in this file is edge-on —
+ * a band on the wall line for a roller, folded panels beside the jambs for a
+ * pair of persiane — because a wall opening is a line in plan and its shutter
+ * is a line over a line. A roof light is a rectangle you are looking straight
+ * down into, so its blind is a rectangle over a rectangle, and how far down it
+ * is, is something you can actually see. Which is also why the sunlight takes
+ * a skylight's blind as a fraction and every other one as up-or-down: the
+ * light has to agree with a picture the viewer is reading directly (see
+ * {@link openingSunFraction}).
+ *
+ * Drawn from the head edge — the same edge the sash is hinged at — so the
+ * blind and the sash share a top and the symbol reads as one object. `amt` is
+ * how far **open** it is, so 0 covers the whole aperture and 1 leaves it
+ * clear, matching every other `amount` in this file.
+ */
+function skylightBlind(
+  length: number,
+  width: number,
+  tone: string,
+  amt: number,
+): SVGTemplateResult {
+  const halfL = length / 2;
+  const halfW = width / 2;
+  const covered = width * (1 - Math.max(0, Math.min(1, amt)));
+  // Nothing to draw rather than a zero-height rect: a rect of no height still
+  // strokes, so a blind fully up left a hard line across the head of the
+  // glass that read as a half-closed one.
+  if (covered <= 0.5) return svg``;
+  const slats = Math.max(2, Math.round(covered / 7));
+  const ticks: SVGTemplateResult[] = [];
+  for (let i = 1; i < slats; i++) {
+    const y = -halfW + (covered * i) / slats;
+    ticks.push(
+      svg`<line x1=${-halfL} y1=${y} x2=${halfL} y2=${y}
+            stroke=${SKIN_PAPER} stroke-width="0.75" />`
+    );
+  }
+  return svg`<g class="fp-skylight-blind">
+      <rect x=${-halfL} y=${-halfW} width=${length} height=${covered}
+            style="fill:${tone};" opacity="0.85" />
       ${ticks}
     </g>`;
 }
@@ -2816,7 +4390,7 @@ export const SHUTTER_MARK_ICON_SIZE = 15;
  */
 export function shutterMarkNormal(
   o: Pick<Opening, "angle" | "flipV">,
-  rot: PlanRotation = 0,
+  rot: number = 0,
 ): { x: number; y: number } {
   const s = o.flipV ? -1 : 1;
   const rad = (o.angle * Math.PI) / 180;
@@ -2825,7 +4399,8 @@ export function shutterMarkNormal(
   if (rot === 90) return { x: -n.y, y: n.x };
   if (rot === 180) return { x: -n.x, y: -n.y };
   if (rot === 270) return { x: n.y, y: -n.x };
-  return n;
+  const { cos, sin } = rotationBasis(rot);
+  return { x: n.x * cos - n.y * sin, y: n.x * sin + n.y * cos };
 }
 
 /**
@@ -2839,8 +4414,8 @@ export function shutterMarkNormal(
  * mirrored by `flipV`, which is what moves the drawn shutter too.
  */
 export function shutterMarkPoint(
-  o: Pick<Opening, "x" | "y" | "angle" | "flipV">,
-  offset: number = SHUTTER_MARK_OFFSET,
+  o: Pick<Opening, "x" | "y" | "angle" | "flipV" | "type" | "length" | "width">,
+  offset: number = openingMarkOffset(o),
 ): { x: number; y: number } {
   const dy = (o.flipV ? -1 : 1) * offset;
   const rad = (o.angle * Math.PI) / 180;
@@ -2848,31 +4423,99 @@ export function shutterMarkPoint(
 }
 
 /**
- * Whether an opening earns a shutter badge: both entities bound, and not
- * switched off (issue #74 follow-up).
+/**
+ * The rectangle a transparent hit target has to cover for `o`, centred on it
+ * and turned by its own `angle`.
  *
- * The badge exists because the second entity is otherwise invisible — the plan
- * draws the shutter, but nothing says the symbol answers to two different
- * things, so press-and-hold is a gesture you would have to already know about
- * to find. With one entity bound there is no second thing to reveal.
+ * Every opening needs one, because the symbol itself is strokes — thin lines
+ * and an arc — and `visiblePainted` hit-testing means a tap only counts when
+ * it lands on a line. What differs is the shape: a wall opening's target is
+ * its gap by a wall's thickness, which is the hole it stands in; a skylight's
+ * is the rectangle it *is*. Sized off the wall for a skylight, the target was
+ * a strip across the middle of a roof light three times as wide, so most of
+ * the symbol you can plainly see was not the button.
+ */
+export function openingHitSize(
+  o: Pick<Opening, "type" | "length" | "width">,
+): { width: number; height: number } {
+  return {
+    width: Math.abs(o.length),
+    height: openingIsSkylight(o) ? skylightWidth(o) : WALL_THICKNESS + 4,
+  };
+}
+
+/**
+ * How far off centre a badge has to sit to clear the symbol it describes.
  *
- * On by default, because a discoverability aid nobody switches on helps
- * nobody. Off is for the plan where every window has a shutter and the icons
- * become the loudest thing on it; the gestures keep working either way.
+ * {@link SHUTTER_MARK_OFFSET} for anything in a wall, whose symbol is a band
+ * a wall thick and whose shutter reaches a little past that — the offset is
+ * measured to clear exactly those. A **skylight** has no such fixed extent: it
+ * is a rectangle as wide as its author drew it, and a badge 22 units off its
+ * centre lands squarely on the glass of any roof light bigger than a hatch,
+ * covering the very thing it is reporting on and stealing its taps.
+ *
+ * So the skylight's is measured from its own edge instead, which keeps the
+ * badge the same distance clear of the symbol at every size.
+ */
+export function openingMarkOffset(
+  o: Pick<Opening, "type" | "length" | "width">,
+): number {
+  return openingIsSkylight(o) ? SHUTTER_MARK_OFFSET + skylightWidth(o) / 2 : SHUTTER_MARK_OFFSET;
+}
+
+/**
+ * Whether an opening's shutter badge is shown when nobody has said: on with
+ * both entities bound, off with the shutter alone (issue #293).
+ *
+ * With both bound the badge exists because the second entity is otherwise
+ * invisible — the plan draws the shutter, but nothing says the symbol answers
+ * to two different things, so press-and-hold is a gesture you would have to
+ * already know about to find. A discoverability aid nobody switches on helps
+ * nobody, so it is on.
+ *
+ * With the shutter alone there is no second thing to reveal, so it is opt-in,
+ * on the terms of the opening's own badge ({@link hasOpeningMark}): a raised
+ * roll-up leaves nothing on the plan but its track line. Defaulting it on here
+ * would have put an icon beside every shutter-only window on plans that never
+ * asked for one.
+ */
+export function shutterMarkDefault(o: Pick<Opening, "entity">): boolean {
+  return !!o.entity;
+}
+
+/**
+ * Whether an opening draws a shutter badge: a shutter bound, and the badge
+ * switched on — see {@link shutterMarkDefault} for what unset means (issue #74
+ * follow-up). Off is for the plan where every window has a shutter and the
+ * icons become the loudest thing on it; the gestures keep working either way.
  */
 export function hasShutterMark(
   o: Pick<Opening, "entity" | "shutterEntity" | "showShutterIcon">,
 ): boolean {
-  return !!(o.entity && o.shutterEntity) && (o.showShutterIcon ?? true);
+  return !!o.shutterEntity && (o.showShutterIcon ?? shutterMarkDefault(o));
 }
 
 /** Last-resort shutter glyphs, for an entity with no device class of its own. */
 const SHUTTER_FALLBACK_ICON = { on: "mdi:window-shutter-open", off: "mdi:window-shutter" };
 
-/** The same, for an opening's own badge — a door reads as a door, glass as glass. */
+/**
+ * The same, for an opening's own badge — a door reads as a door, glass as
+ * glass.
+ *
+ * A skylight borrows the window's `-variant` pair rather than getting a glyph
+ * of its own, because Material Design Icons has no roof window: the nearest
+ * candidates are all buildings seen from outside, which say "house" where this
+ * has to say "open or shut". The variant pair is the same sash drawn at an
+ * angle, which is at least the right object — and a plan that wants better can
+ * name one with {@link Opening.icon}.
+ */
 const OPENING_FALLBACK_ICON: Record<OpeningType, { on: string; off: string }> = {
   door: { on: "mdi:door-open", off: "mdi:door-closed" },
   window: { on: "mdi:window-open", off: "mdi:window-closed" },
+  skylight: { on: "mdi:window-open-variant", off: "mdi:window-closed-variant" },
+  // One glyph for both: a passage is never shut, so there is no pair to pick
+  // from — the badge's colour still says what its entity is doing.
+  passage: { on: "mdi:arrow-expand-horizontal", off: "mdi:arrow-expand-horizontal" },
 };
 
 /**
@@ -2981,14 +4624,14 @@ export function openingMarkIcon(
  * other exists.
  */
 export function openingMarkPoint(
-  o: Pick<Opening, "x" | "y" | "angle" | "flipV">,
+  o: Pick<Opening, "x" | "y" | "angle" | "flipV" | "type" | "length" | "width">,
 ): { x: number; y: number } {
-  return shutterMarkPoint(o, -SHUTTER_MARK_OFFSET);
+  return shutterMarkPoint(o, -openingMarkOffset(o));
 }
 
 export function openingMarkNormal(
   o: Pick<Opening, "angle" | "flipV">,
-  rot: PlanRotation = 0,
+  rot: number = 0,
 ): { x: number; y: number } {
   const n = shutterMarkNormal(o, rot);
   return { x: -n.x, y: -n.y };
@@ -2996,6 +4639,9 @@ export function openingMarkNormal(
 
 /** Style options for {@link renderOpening}. */
 export interface OpeningStyle {
+  /** Independently resolved bottom-to-top multipane states. */
+  panes?: { amount: number; active?: boolean; positionAware?: boolean }[];
+  positionAware?: boolean;
   /** Base color of the jambs / leaf / swing arc. */
   color: string;
   /** Whether the opening is drawn open (default `true`). */
@@ -3006,6 +4652,13 @@ export interface OpeningStyle {
    * existing callers are unaffected. See {@link resolveOpeningAmount}.
    */
   amount?: number;
+  /**
+   * How far a tilt-and-turn sash leans in (issue #409), 0..1: 1 tilted, 0 not.
+   * A number rather than a flag so the card eases it like any other travel.
+   * Hinged windows only, on the first leaf, which stays shut in its frame
+   * while it leans. See {@link resolveOpeningTilted}.
+   */
+  tilt?: number;
   /** Entity-driven "actively open" state: tints the moving parts with `accent`. */
   active?: boolean;
   /**
@@ -3013,6 +4666,17 @@ export interface OpeningStyle {
    * skin's accent, falling back to the HA primary color when unskinned.
    */
   accent?: string;
+  /**
+   * Color of the moving parts while **not** `active` (issue #228). Defaults to
+   * `color`, which is what every opening drew before this existed.
+   *
+   * Deliberately separate from `color` rather than reusing it: `color` also
+   * draws the jambs and the static frame, and those must stay the wall's colour
+   * whichever way the door is — recolouring them would turn the symbol from a
+   * hole in a wall into a coloured shape. This is the leaf, the sash, the swing
+   * arc, and a shutter that is down.
+   */
+  inactive?: string;
   /**
    * External roller shutter layered over the opening (issue #74): how far
    * open (0..1, see {@link shutterAmount}) and whether it wears the accent.
@@ -3049,19 +4713,44 @@ export interface OpeningStyle {
 }
 
 /**
- * Render a door or window as an SVG group centered at the origin, then translated
+ * Render an opening as an SVG group centered at the origin, then translated
  * and rotated into place. The wall behind the opening is cut away by the host via
  * an SVG mask (see {@link renderWallMask}), so this draws only the symbol — jambs,
  * swing arc and the moving leaf/sash, which carry CSS classes so the host's styles
  * can transition them smoothly between open and closed.
  */
 export function renderOpening(o: Opening, style: OpeningStyle): SVGTemplateResult {
+  const panes = windowPanes(o);
+  if (panes.length) {
+    // A plan cannot show stacked glazing: show the most-open moving sash.
+    const i = panes.reduce((best, p, n) =>
+      p.motion !== "fixed" && (best < 0 || (style.panes?.[n]?.amount ?? 0) > (style.panes?.[best]?.amount ?? 0)) ? n : best, -1);
+    const pane = panes[Math.max(0, i)];
+    const state = { ...style, ...style.panes?.[Math.max(0, i)], panes: undefined };
+    const symbol = renderOpening(paneOpening(o, pane), state);
+    // Vertical sash travel disappears when viewed from above. An arrow marks
+    // an open sash and its travel direction without changing its 3D geometry.
+    const sliding = pane.motion === "slide-up" || pane.motion === "slide-down";
+    const amount = Math.max(0, Math.min(1, state.amount ?? (state.open ? 1 : 0)));
+    if (!sliding || amount === 0) return symbol;
+    const direction = pane.motion === "slide-up" ? 1 : -1;
+    return svg`${symbol}<g class="fp-pane-slide-direction" transform="translate(${o.x} ${o.y}) rotate(${o.angle})"
+      stroke=${cssColorOr(state.active ? state.accent ?? SKIN_ACCENT : state.color, SKIN_ACCENT)}
+      stroke-width="2" fill="none" pointer-events="none">
+      <path transform="scale(1 ${direction})" d="M 0 8 L 0 -8 M -4 -3 L 0 -8 L 4 -3" />
+    </g>`;
+  }
   const { color, open = true, active = false, accent = SKIN_ACCENT } = style;
   const half = o.length / 2;
   const cutH = WALL_THICKNESS + 4;
   // The moving parts take the accent color when actively open (sensor-driven).
   // Sanitised: color/accent are config-supplied and land in `style="stroke/fill:…"`.
-  const tone = cssColorOr(active ? accent : color, SKIN_ACCENT);
+  // Sanitised here rather than left to `cssColorOr` below, which falls back to
+  // the *accent* — the colour this symbol wears when it is open. `inactive` is
+  // documented to default to `color`, so a value cssColor refuses has to land
+  // on the wall colour; passing it through raw drew a shut door as an open one
+  // on nothing worse than a typo.
+  const shut = cssColor(style.inactive) ?? color;
   // Fraction open (0..1) drives partial swing/slide. Defaults to the binary
   // `open` so callers that don't pass `amount` render exactly as before.
   const amt = Math.max(0, Math.min(1, style.amount ?? (open ? 1 : 0)));
@@ -3071,12 +4760,89 @@ export function renderOpening(o: Opening, style: OpeningStyle): SVGTemplateResul
   // a branch because two shapes now have two leaves — sliding panels and a
   // hinged double — and both read the same pair.
   const amt2 = style.second ? Math.max(0, Math.min(1, style.second.amount)) : amt;
-  const tone2 = style.second
-    ? cssColorOr(style.second.active ? accent : color, SKIN_ACCENT)
-    : tone;
+  /**
+   * The colour a leaf wears, from what it is *doing* rather than from what its
+   * sensor says (issue #228).
+   *
+   * `active` and "drawn shut" agree for every entity-bound opening, which is
+   * why this started life as `active ? accent : shut`. They come apart with no
+   * entity: a swing door with no sensor is drawn **open** by the static
+   * floor-plan convention ({@link openingDefaultOpen}) and is never active, so
+   * reading "not active" as "closed" painted a wide-open door in the colour
+   * that is documented to mean shut.
+   *
+   * Asking the amount instead makes the option mean what it says on all four
+   * corners: an unbound window (drawn shut) wears it, an unbound door (drawn
+   * open) does not, and a bound opening is unchanged either way. It also gets
+   * the per-leaf case right for free — a double with one sash open and one shut
+   * paints each from its own amount, which a single `active` flag could not
+   * express.
+   */
+  const leafTone = (isActive: boolean, a: number) =>
+    cssColorOr(isActive ? accent : a === 0 ? shut : color, SKIN_ACCENT);
+  const tone = leafTone(active, amt);
+  const tone2 = style.second ? leafTone(!!style.second.active, amt2) : tone;
 
   let body: SVGTemplateResult;
-  if (openingMotion(o) === "swing") {
+  if (openingIsSkylight(o)) {
+    // A hole in the ceiling, seen from below. The only opening in this file
+    // with two plan dimensions, and the only one drawn *over* the floor rather
+    // than in a gap sawn out of a wall — nothing cuts the wall band for it,
+    // because it stands in no wall (see renderWallMask).
+    //
+    // Four marks, and each is doing a job:
+    //
+    // - the **kerb**, a plain rectangle in the wall's own colour, because that
+    //   is what the hole is lined with and what makes it read as structure
+    //   rather than as a rug;
+    // - the **diagonals**, dashed. This is the convention that says "above the
+    //   cut plane" on a floor plan, and it is the only thing in the symbol
+    //   that distinguishes a roof light from a rectangular piece of furniture
+    //   at a glance. Dashed, because everything overhead is;
+    // - the **sash**, which foreshortens as it opens. A velux is hinged at its
+    //   head and swings out, so from directly below you do not see it sweep
+    //   anywhere — you see it get shorter, until wide open it is the edge-on
+    //   sliver next to its own hinge. That is the whole animation, and it is
+    //   the honest one: a plan view of a top-hung sash has nowhere else to go.
+    //   The same reasoning as the awning branch below, one axis further round;
+    // - the **hinge line**, thicker, along the head edge, so a shut skylight
+    //   still says which way it opens. `flipV` turns the sash to the other
+    //   edge, exactly as it does for every other opening.
+    const halfL = half;
+    const halfW = skylightWidth(o) / 2;
+    // The glass sits inside the kerb, and the inset is a fraction of the
+    // smaller side rather than a constant: a constant swallowed a small roof
+    // light whole and was invisible on a large one.
+    const inset = Math.max(1.5, Math.min(4, Math.min(halfL, halfW) * 0.18));
+    const gl = Math.max(0.5, halfL - inset);
+    const gw = Math.max(0.5, halfW - inset);
+    // How much of the aperture the sash still covers. Not down to zero: fully
+    // open it is a sash seen edge-on, which is a sliver and not nothing, and
+    // a pane that vanished read as a skylight that had been deleted.
+    const paneH = gw * 2 * (1 - amt * 0.82);
+    body = svg`
+        <!-- the kerb -->
+        <rect x=${-halfL} y=${-halfW} width=${halfL * 2} height=${halfW * 2}
+              fill="none" stroke=${color} stroke-width="2" />
+        <!-- "above you": the plan convention for anything overhead -->
+        <line x1=${-gl} y1=${-gw} x2=${gl} y2=${gw}
+              stroke=${color} stroke-width="1" stroke-dasharray="4 4" opacity="0.55" />
+        <line x1=${-gl} y1=${gw} x2=${gl} y2=${-gw}
+              stroke=${color} stroke-width="1" stroke-dasharray="4 4" opacity="0.55" />
+        <!-- the sash, foreshortening toward its hinge as it swings out -->
+        <rect x=${-gl} y=${-gw} width=${gl * 2} height=${paneH}
+              fill="none" stroke=${tone} stroke-width="1.5"
+              stroke-dasharray=${amt > 0.02 ? "5 4" : nothing} />
+        <!-- the head it is hung from -->
+        <line x1=${-gl} y1=${-halfW} x2=${gl} y2=${-halfW}
+              stroke=${tone} stroke-width="2.5" />`;
+  } else if (openingIsPassage(o)) {
+    // A gap with nothing in it (issue #309). The wall mask has already cut
+    // the hole, and the hole is the whole symbol: no jambs, no leaf, no arc.
+    // The group is still emitted, so the gap keeps its `data-id` for CSS and
+    // anything layered over it — a shutter — still has a frame to sit in.
+    body = svg``;
+  } else if (openingMotion(o) === "swing") {
     // One symbol for every hinged opening. A single-sash window (issue #73)
     // and a plain door draw the same thing; so do a double door and a pair of
     // casement leaves. The differences are the leaf count and the jambs, so
@@ -3084,9 +4850,12 @@ export function renderOpening(o: Opening, style: OpeningStyle): SVGTemplateResul
     // the same markup, which is how the door came to have no way of being a
     // double at all.
     const two = openingSash(o) === "double";
-    // One leaf spans the opening; two split it. The arc radius follows,
-    // because it is the path the leaf's own tip sweeps.
-    const leafW = two ? half : o.length;
+    // One leaf spans the opening; two split it. A single sash may also be
+    // narrower than its frame (issue #218), the rest of which is fixed glass.
+    // The arc radius follows, because it is the path the leaf's own tip
+    // sweeps — a half-width sash sweeps a half-width quarter-circle.
+    const span = openingSashSpan(o);
+    const leafW = two ? half : o.length * span;
     const arcLen = (Math.PI / 2) * leafW;
     // Revealed via stroke-dashoffset so each arc "draws on" as its leaf opens.
     // Each arc is drawn from its own leaf's state, so a pair of casement sashes
@@ -3115,8 +4884,21 @@ export function renderOpening(o: Opening, style: OpeningStyle): SVGTemplateResul
                 tone2,
                 amt2
               )}`
-            : arc(`M ${half} 0 A ${o.length} ${o.length} 0 0 0 ${-half} ${-o.length}`, tone, amt)
+            : // Hinged at the −x jamb, so the tip starts `leafW` along the wall
+              // and ends `leafW` out from it. At full span that is exactly the
+              // arc this drew before `sashSpan` existed.
+              arc(`M ${-half + leafW} 0 A ${leafW} ${leafW} 0 0 0 ${-half} ${-leafW}`, tone, amt)
         }
+        ${
+          // The pane the sash does not cover: fixed glass, drawn in the base
+          // colour because it never opens and so is never the active part.
+          // Nothing at full span, which is every opening that predates this.
+          span < 1
+            ? svg`<line x1=${-half + leafW} y1="0" x2=${half} y2="0"
+              stroke=${color} stroke-width=${o.type === "window" ? 1.5 : 2.5} />`
+            : nothing
+        }
+        ${tiltMark(o, style.tilt, two ? half : leafW, half, tone)}
         <!-- leaf hinged at the left jamb (flipH mirrors it to the right one) -->
         <g transform="translate(${-half} 0)">
           <g class="fp-door-leaf" style="transform:rotate(${-90 * amt}deg);">
@@ -3136,6 +4918,98 @@ export function renderOpening(o: Opening, style: OpeningStyle): SVGTemplateResul
             : nothing
         }
       `;
+  } else if (openingMotion(o) === "fixed") {
+    // A window that does not open (issue #218): a bay window, a picture
+    // window, a sealed pane. Jambs and glass, no leaf, no arc, no track —
+    // there is nothing here that could move, which is the whole statement.
+    //
+    // Drawn from `color` rather than `tone` on purpose: `tone` is the accent a
+    // moving part wears while it is open, and this one is never either. A
+    // fixed pane with a contact bound to it (people do bind them, for the tap
+    // target and the badge) must not light up as though it had swung.
+    const t = o.type === "window" ? 1.5 : 2.5; // glass vs solid panel
+    body = svg`
+        ${
+          o.type === "window"
+            ? svg`
+        <line x1=${-half} y1=${-cutH / 2} x2=${-half} y2=${cutH / 2}
+              stroke=${color} stroke-width="2" />
+        <line x1=${half} y1=${-cutH / 2} x2=${half} y2=${cutH / 2}
+              stroke=${color} stroke-width="2" />`
+            : nothing
+        }
+        <line x1=${-half} y1="0" x2=${half} y2="0"
+              stroke=${color} stroke-width=${t} />`;
+  } else if (openingMotion(o) === "awning") {
+    // Top-hinged window (issue #272): hinged at its head, swinging out at the
+    // sill. "My windows are hinged at the top and swing out at the bottom."
+    //
+    // Every other opening we draw rotates *within* the plan — a casement
+    // sweeps an arc across the floor, a slider travels along the wall. This one
+    // rotates about a horizontal axis and leaves the plan altogether, so the
+    // plan view is the sash seen edge-on: a blade projecting from the wall,
+    // narrowing as it goes because you are looking along it, with the hinge
+    // knuckles left behind on the wall line and the glass it vacated drawn as
+    // a broken line.
+    //
+    // Only `amount` drives it. `sash` and `flipH` are meaningless here (there
+    // is no hinge jamb to pick and no second leaf to hang), while `flipV` falls
+    // out of the mirror every opening already gets — which is also how you draw
+    // a bottom-hinged hopper that opens inward.
+    const hingeW = Math.min(12, o.length * 0.16);
+    const hingeH = 5;
+    // Knuckle centres, tucked just inside each jamb.
+    const hx = half - hingeW / 2 - 1;
+    // The blade spans between the knuckles, and projects with `amt`. Capped
+    // against the opening's own half-length so a wide window does not throw a
+    // blade halfway across the room.
+    const bx = Math.max(0, hx - hingeW / 2);
+    const depth = Math.min(half * 0.62, 34) * amt;
+    // Capped against the blade's own half-width. A tiny opening leaves almost
+    // no room between the knuckles — `bx` reaches 0 below about 3.5 units —
+    // and an uncapped taper then pulls the far corners past each other, so the
+    // "trapezoid" crosses itself and draws inverted. Nothing that small is
+    // legible on a plan, but the editor's Length field allows it, and a shape
+    // that folds through itself is not a drawing of anything. The cap only
+    // engages under ~4.5 units; at every size you would actually draw, the
+    // taper is well under it.
+    const taper = Math.min(depth * 0.16, bx * 0.4);
+    const openNow = amt > 0.02;
+    body = svg`
+        <!-- jambs, as any window -->
+        <line x1=${-half} y1=${-cutH / 2} x2=${-half} y2=${cutH / 2}
+              stroke=${color} stroke-width="2" />
+        <line x1=${half} y1=${-cutH / 2} x2=${half} y2=${cutH / 2}
+              stroke=${color} stroke-width="2" />
+        <!-- The glass line: solid while the sash is shut and sitting in it,
+             broken once the sash has swung out and left the gap behind. -->
+        <line x1=${-half} y1="0" x2=${half} y2="0"
+              stroke=${tone} stroke-width="1.5"
+              stroke-dasharray=${openNow ? "6 4" : nothing} />
+        ${
+          openNow
+            ? // A polyline, not a polygon, and that is the whole point of the
+              // broken line above it. A closed shape strokes its own base back
+              // along y=0 — straight over the dashes, solid — and the only
+              // glass left uncovered would be the sliver outside `bx`, which
+              // is exactly where the knuckles sit. The line would have been
+              // dashed in the markup and solid on the screen at every size.
+              svg`<polyline
+                    points="${-bx},0 ${-bx + taper},${-depth} ${bx - taper},${-depth} ${bx},0"
+                    fill="none" stroke=${tone} stroke-width="1.5"
+                    stroke-linejoin="round" />`
+            : nothing
+        }
+        <!-- Hinge knuckles, drawn whether or not it is open: they are what says
+             this window is top-hung rather than fixed when it happens to be
+             shut, and the request asked for them by name. -->
+        ${[-hx, hx].map(
+          (cx) => svg`
+          <rect x=${cx - hingeW / 2} y=${-hingeH / 2} width=${hingeW} height=${hingeH}
+                fill="none" stroke=${tone} stroke-width="1.25" />
+          <line x1=${cx} y1=${-hingeH / 2} x2=${cx} y2=${hingeH / 2}
+                stroke=${tone} stroke-width="1.25" />`
+        )}`;
   } else if (openingMotion(o) === "roll") {
     // Roll-up cover — garage door, roller shutter (issues #45 / #47). Unlike a
     // slider nothing travels along the wall: the curtain leaves the floor
@@ -3286,23 +5160,29 @@ export function renderOpening(o: Opening, style: OpeningStyle): SVGTemplateResul
   // sash so a shut shutter visibly covers an open window. Its own
   // active/accent state is independent of the window's.
   if (style.shutter) {
-    const shutterTone = cssColorOr(
-      style.shutter.active ? (style.shutter.accent ?? accent) : color,
-      SKIN_ACCENT
-    );
+    // A shutter that is down follows the opening's closed colour, the way one
+    // that is up follows its accent (issue #228).
     const shutterAmt = Math.max(0, Math.min(1, style.shutter.amount));
+    // Same rule as the leaf above, with the shutter's own accent: a shutter is
+    // "shut" when it is down, not merely when its contact is quiet.
+    const shutterLeaf = (isActive: boolean | undefined, a: number) =>
+      cssColorOr(isActive ? (style.shutter!.accent ?? accent) : a === 0 ? shut : color, SKIN_ACCENT);
+    const shutterTone = shutterLeaf(style.shutter.active, shutterAmt);
     // The hinged pair's other panel, on its own contact when it has one
     // (issue #159); without one it folds with the first, as before.
     const second = style.shutter.second;
-    const shutterTone2 = second
-      ? cssColorOr(
-          second.active ? (style.shutter.accent ?? accent) : color,
-          SKIN_ACCENT
-        )
-      : shutterTone;
     const shutterAmt2 = second ? Math.max(0, Math.min(1, second.amount)) : shutterAmt;
+    const shutterTone2 = second ? shutterLeaf(second.active, shutterAmt2) : shutterTone;
     body = svg`${body}${
-      style.shutter.style === "swing"
+      // A roof light's blind is neither of the wall shapes: it is neither a
+      // band on the wall line nor a pair of panels beside the jambs, but a
+      // sheet drawn across the aperture you are looking down into. It also
+      // ignores `shutterStyle` — there is only the one way a velux blind
+      // travels, and offering a hinged one would be offering a shutter that
+      // folds back against a roof.
+      openingIsSkylight(o)
+        ? skylightBlind(o.length, skylightWidth(o), shutterTone, shutterAmt)
+        : style.shutter.style === "swing"
         ? swingShutter(
             o.length,
             cutH,
@@ -3312,7 +5192,16 @@ export function renderOpening(o: Opening, style: OpeningStyle): SVGTemplateResul
             shutterTone2,
             shutterAmt2
           )
-        : rollCurtain(o.length, shutterTone, shutterAmt)
+        : svg`${
+            // Up or moving, the track wears the shutter's accent (issue #375),
+            // as a roll-up door's does (#154): fully raised the curtain has
+            // scaled away, and without this line the colour only ever showed
+            // part-way down. Shut, the band covers the line, so none is drawn.
+            style.shutter.active
+              ? svg`<line x1=${-half} y1="0" x2=${half} y2="0"
+                    stroke=${shutterTone} stroke-width="0.75" />`
+              : nothing
+          }${rollCurtain(o.length, shutterTone, shutterAmt)}`
     }`;
   }
   const { sx, sy } = openingMirror(o);
@@ -3342,41 +5231,192 @@ export function normalizePlanRotation(v: unknown): PlanRotation {
 }
 
 /**
- * Resolve a config `rotation` to a concrete step, same as
- * {@link normalizePlanRotation} except for the literal `"auto"` (Marco's
- * fork): picks whichever of 0 / 90 makes the plan's own orientation
- * (landscape/portrait, from its unrotated `width`/`height`) match the
- * viewport's — 180/270 are never chosen automatically, since they don't
- * change which axis is longer and so never affect the fit either way.
- * An explicit numeric `rotation` always wins; "auto" only applies when the
- * plan author hasn't picked a fixed orientation themselves.
+ * `rotation: "auto"` (fork): 0 or 90, whichever makes the plan's own
+ * orientation (from its unrotated width/height) match the screen's. A plan
+ * drawn tall turns landscape on a landscape monitor and back on a phone held
+ * portrait. 180/270 never change which axis is longer, so they are never
+ * picked. A square plan counts as landscape. With no orientation known
+ * (`portrait` undefined) it stays at 0 rather than guessing.
  */
-export function resolvePlanRotation(
-  v: unknown,
-  planWidth: number,
-  planHeight: number,
-  viewportLandscape: boolean,
-  landscapeOverride?: unknown,
-  portraitOverride?: unknown
-): PlanRotation {
-  if (v !== "auto") return normalizePlanRotation(v);
-  // Manual per-orientation pin (Marco's fork) beats the match-orientation
-  // heuristic below — "auto" then means "auto *which of my two answers*",
-  // not "auto-compute one". Either can be set without the other; an unset
-  // one still falls through to the heuristic for that orientation only.
-  if (viewportLandscape && landscapeOverride != null) return normalizePlanRotation(landscapeOverride);
-  if (!viewportLandscape && portraitOverride != null) return normalizePlanRotation(portraitOverride);
-  const planLandscape = planWidth >= planHeight;
-  return planLandscape === viewportLandscape ? 0 : 90;
+export function autoPlanRotation(planWidth: number, planHeight: number, portrait?: boolean): PlanRotation {
+  if (portrait === undefined) return 0;
+  return planWidth >= planHeight === !portrait ? 0 : 90;
 }
 
-/** Canvas size as displayed: 90°/270° swap width and height. */
+/**
+ * The rotation a plan is actually drawn at, given which way the screen is
+ * (issue #237).
+ *
+ * `rotation` is the answer for both orientations until one of the two
+ * overrides says otherwise, so a config that sets neither behaves exactly as
+ * it did before this existed — including a config that sets no rotation at
+ * all, which is most of them. An override written with no value at all
+ * (`rotationPortrait:`, which YAML parses to `null`) counts as not set.
+ *
+ * `portrait` is `undefined` where the question cannot be asked (a card
+ * rendered without a window, which is every test in this suite and the
+ * server-side pass in some setups). That falls back to `rotation` rather than
+ * guessing an orientation, because guessing wrong rotates the plan.
+ */
+export function resolvePlanRotation(
+  c: Pick<FloorplanCardConfig, "rotation" | "rotationPortrait" | "rotationLandscape"> &
+    Partial<Pick<FloorplanCardConfig, "width" | "height">>,
+  portrait?: boolean
+): PlanRotation {
+  const base =
+    c.rotation === "auto"
+      ? autoPlanRotation(c.width ?? DEFAULT_WIDTH, c.height ?? DEFAULT_HEIGHT, portrait)
+      : normalizePlanRotation(c.rotation);
+  if (portrait === undefined) return base;
+  const override = portrait ? c.rotationPortrait : c.rotationLandscape;
+  // `== null`, not `=== undefined`: a key written with no value —
+  // `rotationPortrait:` — parses to `null`, and the card's own numeric guard
+  // lets it through (it only rejects non-numbers that are not nullish, the
+  // same way an empty `trackers:` is treated as unset rather than malformed).
+  // Read as a value it would normalize to 0 and *silently override* the base
+  // rotation, which is the one thing an unset override must never do.
+  return override == null ? base : normalizePlanRotation(override);
+}
+
+/**
+ * The angle a device badge or text is drawn at on a plan displayed at `rot`
+ * (issue #387).
+ *
+ * Unturned, a badge stays upright under rotation, so a rotated plan is still
+ * readable. A badge given an angle of its own was turned to line up with
+ * something in the drawing — an LED strip along a diagonal wall — and that
+ * line turns with the plan, so the badge has to turn with it. Any angle but 0
+ * counts, including 360: that is the way to have a badge drawn straight along
+ * a horizontal wall follow the plan too, since 0 cannot tell "upright" from
+ * "aligned with the x axis".
+ */
+export function overlayAngle(angle: number, rot: number): number {
+  return angle === 0 ? 0 : angle + rot;
+}
+
+/**
+ * {@link overlayAngle} for text, which also has to stay readable: turned with
+ * the plan, a label drawn along a wall can end up upside down, so it is
+ * flipped half a turn to read along the same line the right way up. Only on a
+ * rotated display — on the plan as drawn the angle is exactly what was set.
+ */
+export function textOverlayAngle(angle: number, rot: number): number {
+  const a = overlayAngle(angle, rot);
+  if (a === 0 || rot % 360 === 0) return a;
+  const r = (((a + 180) % 360) + 360) % 360 - 180; // -180 ≤ r < 180
+  return r > 90 ? r - 180 : r < -90 ? r + 180 : r;
+}
+
+/**
+ * The two ways a `MediaQueryList` can be listened to. Duck-typed rather than
+ * taking the DOM interface, so this is reachable from a node test — which is
+ * the whole reason it is a function instead of four lines inside the card's
+ * `connectedCallback` (issue #237).
+ */
+export interface OrientationQuery {
+  addEventListener?: (type: "change", fn: (e: { matches: boolean }) => void) => void;
+  removeEventListener?: (type: "change", fn: (e: { matches: boolean }) => void) => void;
+  addListener?: (fn: (e: { matches: boolean }) => void) => void;
+  removeListener?: (fn: (e: { matches: boolean }) => void) => void;
+}
+
+/**
+ * Subscribe to a media query, returning the matching unsubscribe (issue #237).
+ *
+ * `MediaQueryList` has only been an `EventTarget` since Safari 14 / Chrome 39;
+ * older WebViews carry the deprecated `addListener` alone. That matters here
+ * more than it usually would, because the devices this feature exists for —
+ * wall tablets, an old phone propped in a hallway — are exactly the ones
+ * likely to be running one, and calling a missing method would throw out of
+ * `connectedCallback` and take the card's whole render with it.
+ *
+ * Add and remove are chosen the same way, so a listener registered through the
+ * legacy API is removed through it too: crossing them leaves the listener
+ * attached to a card that is gone.
+ *
+ * Where neither exists this subscribes to nothing and returns a no-op. The
+ * card reads the query's current value *before* calling this, so that case is
+ * still right on load — it just stops following the device being turned.
+ */
+export function subscribeOrientation(
+  q: OrientationQuery,
+  fn: (e: { matches: boolean }) => void
+): () => void {
+  if (typeof q.addEventListener === "function") {
+    q.addEventListener("change", fn);
+    return () => q.removeEventListener?.("change", fn);
+  }
+  if (typeof q.addListener === "function") {
+    q.addListener(fn);
+    return () => q.removeListener?.(fn);
+  }
+  return () => {};
+}
+
+/**
+ * Where the floor switcher should be anchored (issue #281), or `undefined` for
+ * the top-right corner it has always used.
+ *
+ * A position is only usable if both halves are real numbers — a half-written
+ * `floorSwitcher: { x: 100 }` is not a point, and placing it at an implied 0
+ * would drop the switcher in the top-left corner with nothing saying why.
+ */
+export function floorSwitcherAnchor(
+  c: Pick<FloorplanCardConfig, "floorSwitcher">,
+): { x: number; y: number } | undefined {
+  const p = c.floorSwitcher;
+  if (!p || typeof p !== "object") return undefined;
+  const x = switcherCoord(p.x);
+  const y = switcherCoord(p.y);
+  return x === undefined || y === undefined ? undefined : { x, y };
+}
+
+/**
+ * One coordinate, or `undefined` if it is not a number anyone wrote on purpose.
+ *
+ * Checks the type before coercing, because `Number()` is far too willing:
+ * `null`, `""`, `false` and `[]` all come back as 0. YAML produces the first
+ * two for a key written with no value — `floorSwitcher: { x:, y: 100 }` — and
+ * reading that as 0 would silently park the switcher on the left edge while
+ * the guard above claimed to have rejected it. A numeric *string* is still
+ * accepted: YAML hands those over freely and they are a real number someone
+ * typed.
+ */
+function switcherCoord(v: unknown): number | undefined {
+  if (typeof v === "number") return Number.isFinite(v) ? v : undefined;
+  if (typeof v !== "string" || v.trim() === "") return undefined;
+  const n = Number(v);
+  return Number.isFinite(n) ? n : undefined;
+}
+
+/** Axis-aligned bounds of the rotated plan, including intermediate orbit angles. */
 export function rotatedCanvasSize(
   w: number,
   h: number,
-  rot: PlanRotation
+  rot: number
 ): { w: number; h: number } {
-  return rot === 90 || rot === 270 ? { w: h, h: w } : { w, h };
+  const { cos, sin } = rotationBasis(rot);
+  return { w: Math.abs(cos) * w + Math.abs(sin) * h, h: Math.abs(sin) * w + Math.abs(cos) * h };
+}
+
+/**
+ * Map a plan *direction* into the rotated (displayed) frame (issue #280).
+ *
+ * The overlay is HTML, so unlike the SVG it is never transformed as a whole —
+ * each anchor is remapped instead, which is what keeps badges and labels
+ * upright at any rotation. That is right for a glyph and wrong for a bearing:
+ * an angle like a motion sensor's ripple direction describes where the sensor
+ * looks *in the room*, so when the plan turns under it the angle has to turn
+ * too, or the cone points at a different wall than the one it was aimed at.
+ *
+ * Degrees clockwise from plan-north, matching how {@link rotatePlanPoint} turns
+ * the plan: at 90° the top of the plan becomes the right of the screen, so a
+ * bearing of 0 becomes 90. The result is normalised into 0..360 so callers can
+ * hand it straight to CSS.
+ */
+export function rotatePlanAngle(angle: number, rot: number): number {
+  const a = cssNumber(angle, 0) + rot;
+  return ((a % 360) + 360) % 360;
 }
 
 /** Map a plan point into the rotated (displayed) frame. */
@@ -3385,7 +5425,7 @@ export function rotatePlanPoint(
   y: number,
   w: number,
   h: number,
-  rot: PlanRotation
+  rot: number
 ): { x: number; y: number } {
   switch (rot) {
     case 90:
@@ -3394,8 +5434,14 @@ export function rotatePlanPoint(
       return { x: w - x, y: h - y };
     case 270:
       return { x: y, y: w - x };
-    default:
+    case 0:
       return { x, y };
+    default: {
+      const { cos, sin } = rotationBasis(rot);
+      const d = rotatedCanvasSize(w, h, rot);
+      return { x: (x - w / 2) * cos - (y - h / 2) * sin + d.w / 2,
+        y: (x - w / 2) * sin + (y - h / 2) * cos + d.h / 2 };
+    }
   }
 }
 
@@ -3405,7 +5451,7 @@ export function rotatePlanPoint(
  * (HTML, remapped per point) and the drawing (SVG, one transform) must land
  * on the same pixels or badges drift off their walls.
  */
-export function planRotationTransform(w: number, h: number, rot: PlanRotation): string {
+export function planRotationTransform(w: number, h: number, rot: number): string {
   switch (rot) {
     case 90:
       return `translate(${h} 0) rotate(90)`;
@@ -3413,8 +5459,12 @@ export function planRotationTransform(w: number, h: number, rot: PlanRotation): 
       return `translate(${w} ${h}) rotate(180)`;
     case 270:
       return `translate(0 ${w}) rotate(-90)`;
-    default:
+    case 0:
       return "";
+    default: {
+      const d = rotatedCanvasSize(w, h, rot);
+      return `translate(${d.w / 2} ${d.h / 2}) rotate(${rot}) translate(${-w / 2} ${-h / 2})`;
+    }
   }
 }
 
@@ -3482,7 +5532,7 @@ export const SUN_ELEVATION_FULL = 12;
  * blindly turns "we do not know" into a confident wrong answer, so each
  * caller gets `undefined` and applies its own fail-bright default.
  */
-function liveSunAttribute(value: unknown): number | undefined {
+export function liveSunAttribute(value: unknown): number | undefined {
   const usable = typeof value === "number" || (typeof value === "string" && value.trim() !== "");
   if (!usable) return undefined;
   const n = typeof value === "number" ? value : Number(value);
@@ -3574,6 +5624,199 @@ export function sunlightStrengthOf(
   return sunIsPinned(cfg) ? 1 : sunlightStrength(elevation);
 }
 
+/**
+ * How much of the sun gets through the clouds for this plan (issue #201):
+ * `cover` is what {@link cloudCover} read, and no reading dims nothing.
+ *
+ * Separate from {@link sunlightStrengthOf} because it does a different job.
+ * That one says whether it is day at all and fades the whole layer, shade
+ * included, since a plan does not keep its shadows after sunset. Clouds only
+ * hide the sun, so they fade what the sun lights and leave the shade where it
+ * was — see {@link SunlightOptions.direct}. A pinned plan ignores them, as it
+ * ignores the sun's height: both are readings of a sky it declined to follow.
+ */
+export function sunThroughCloud(
+  cfg: Pick<FloorplanCardConfig, "sunBearing">,
+  cover: number | undefined,
+): number {
+  return sunIsPinned(cfg) ? 1 : cloudFactor(cover, CLOUD_DIRECT_MIN);
+}
+
+// ---- clouds -----------------------------------------------------------------
+
+/**
+ * What full cloud cover leaves of the **direct** light (issue #201).
+ *
+ * Not zero, although a thick overcast does hide the sun outright. A cover
+ * reading cannot tell that overcast from a veil of high cirrus, which Met.no
+ * reports as cover just the same and which the sun still throws an edged
+ * patch through. Drawn as no sun at all, a plan would be wrong on exactly the
+ * days it is most often looked at. A quarter still reads as "not much sun
+ * today" at a glance.
+ */
+export const CLOUD_DIRECT_MIN = 0.25;
+
+/**
+ * What full cloud cover leaves of the **diffuse** sky light — far more than
+ * the direct light keeps. Clouds hide the sun, not the sky, and an overcast
+ * sky is roughly as bright as a clear one away from the sun. What makes a grey
+ * day read dim is the missing sun patches, and the direct layer already takes
+ * those away.
+ */
+export const CLOUD_DIFFUSE_MIN = 0.7;
+
+/**
+ * Cloud cover, 0..1, from {@link FloorplanCardConfig.cloudCoverEntity} — or
+ * `undefined` when there is no reading.
+ *
+ * A `weather` entity carries it as the `cloud_coverage` attribute; its state
+ * is the condition ("rainy"), not a number. Anything else is read from its
+ * state, which is how integrations that split the weather into sensors report
+ * it. Both are percentages. Through {@link liveSunAttribute} for the reason
+ * that function exists: `Number(null)` is 0, and 0 here is a confidently clear
+ * sky.
+ */
+export function cloudCover(
+  entityId: string | undefined,
+  hass: Pick<RenderHass, "states"> | undefined,
+): number | undefined {
+  if (typeof entityId !== "string" || !entityId) return undefined;
+  const st = hass?.states[entityId];
+  if (!st) return undefined;
+  const pct = liveSunAttribute(
+    entityId.startsWith("weather.") ? st.attributes?.cloud_coverage : st.state
+  );
+  return pct === undefined ? undefined : Math.max(0, Math.min(100, pct)) / 100;
+}
+
+/**
+ * How much of a light the clouds leave, 0..1: all of it under a clear sky,
+ * `min` of it under full cover, and linear between — the share of the day the
+ * sun spends behind a cloud grows with the share of the sky that is cloud.
+ *
+ * No reading dims nothing. Each layer keeps its own policy for a *sun* it
+ * cannot read; an unreadable weather only means the plan does not know about
+ * the clouds, and drawing it as it was before it knew is the honest answer.
+ */
+export function cloudFactor(cover: number | undefined, min: number): number {
+  return cover === undefined ? 1 : 1 - (1 - min) * cover;
+}
+
+// ---- moonlight --------------------------------------------------------------
+
+/**
+ * Colour of moonlight: a cool white, against the sun's warm one. Skins restyle
+ * it through `--fp-skin-moonlight`, as they do the sun's.
+ */
+export const MOON_LIGHT_COLOR = "var(--fp-skin-moonlight, #c4d6ff)";
+
+/**
+ * How strong a full moon high in a dark sky is drawn, where the sun is 1.
+ *
+ * Not to scale — the real ratio is about 1 to 400,000, and a plan drawn to it
+ * would show nothing. What it has to be is clearly weaker than any sun, so a
+ * moonlit room never reads as a sunny one.
+ */
+export const MOON_STRENGTH = 0.6;
+
+/**
+ * How often the card redraws while moonlight is on: about a degree of the
+ * moon's travel across the sky, the cadence Home Assistant itself updates
+ * `sun.sun` at through the day.
+ */
+export const MOON_TICK_MS = 4 * 60_000;
+
+/**
+ * Whether the plan draws moonlight: `moonlight` on, as an add-on to sunlight
+ * that follows the real sun. A pinned sun never sets, so there is no night
+ * for a moon to light.
+ */
+export function moonlightOn(
+  c: Pick<FloorplanCardConfig, "moonlight" | "sunlight" | "sunBearing">,
+): boolean {
+  return c.moonlight === true && c.sunlight === true && !sunIsPinned(c);
+}
+
+/**
+ * How much of the night there is for the moon, 0..1, from `sun.sun`'s
+ * elevation: none while the sun is up, all of it once the sun is
+ * {@link SUN_ELEVATION_NIGHT} below the horizon — where Follow the sun reaches
+ * its night brightness — and eased between.
+ *
+ * It starts where the sunlight ends. The sun's patches are gone at the
+ * horizon (see {@link sunlightStrength}), so dusk hands the light from one to
+ * the other rather than drawing both at once; the moon could not compete with
+ * a twilight sky anyway.
+ *
+ * An unreadable sun means no moonlight. The direct sun fails bright, so an
+ * outage already looks like day, and a moon drawn over it would say it was
+ * night as well.
+ */
+export function moonNightFactor(sunElevation: unknown): number {
+  const e = liveSunAttribute(sunElevation);
+  if (e === undefined || e >= 0) return 0;
+  if (e <= SUN_ELEVATION_NIGHT) return 1;
+  const t = e / SUN_ELEVATION_NIGHT;
+  return t * t * (3 - 2 * t);
+}
+
+/**
+ * The moon's light on this plan at `time`, or `undefined` when there is none
+ * to draw: the moon below the horizon, the sun up, a new moon, or no location
+ * to find the moon from.
+ *
+ * `dir` is the way the light travels, as {@link sunLightDirection} gives it
+ * for the sun; `altitude` is what the reach scales by, exactly as the sun's
+ * elevation does, since a patch is as deep as the opening is tall over the
+ * tangent of the light's angle whatever is shining.
+ */
+export function moonlightOf(
+  c: Pick<FloorplanCardConfig, "north"> & { sectionFacing?: number },
+  time: number,
+  location: { latitude?: unknown; longitude?: unknown } | undefined,
+  sunElevation: unknown,
+  cover?: number,
+): { dir: { x: number; y: number }; strength: number; altitude: number } | undefined {
+  const lat = location?.latitude;
+  const lon = location?.longitude;
+  if (typeof lat !== "number" || !Number.isFinite(lat)) return undefined;
+  if (typeof lon !== "number" || !Number.isFinite(lon)) return undefined;
+  if (!Number.isFinite(time)) return undefined;
+  const night = moonNightFactor(sunElevation);
+  if (!(night > 0)) return undefined;
+  const moon = moonPosition(time, lat, lon);
+  // The same climb out of the horizon the sun's light makes: nothing below
+  // it, full by SUN_ELEVATION_FULL.
+  const strength =
+    MOON_STRENGTH *
+    sunlightStrength(moon.altitude) *
+    moonIllumination(time) *
+    night *
+    cloudFactor(cover, CLOUD_DIRECT_MIN);
+  if (!(strength > 0)) return undefined;
+  return {
+    // On a section the moon's height is its direction, as the sun's is.
+    dir:
+      sectionFacingOf(c) === undefined
+        ? planDirection(moon.bearing + 180, c.north ?? 0)
+        : sectionLightDirection(c.sectionFacing as number, moon.bearing, moon.altitude),
+    strength,
+    altitude: moon.altitude,
+  };
+}
+
+/**
+ * The cloud entity, when a layer is going to read it. Direct sunlight reads
+ * the sky only while it follows the real sun; ambient daylight always does.
+ */
+export function cloudCoverEntityOf(
+  c: Pick<FloorplanCardConfig, "cloudCoverEntity" | "sunlight" | "sunBearing" | "ambientDaylight">,
+): string | undefined {
+  const id = typeof c.cloudCoverEntity === "string" ? c.cloudCoverEntity.trim() : "";
+  if (!id) return undefined;
+  return c.ambientDaylight || (c.sunlight && !sunIsPinned(c)) ? id : undefined;
+}
+
 // ---- sunlight through the openings ----------------------------------------
 //
 // The sun is far enough away that its rays arrive parallel, which is what
@@ -3648,6 +5891,216 @@ export function sunReachFraction(value: unknown): number {
 }
 
 /**
+ * How far a skylight's patch of light slides from the skylight itself, as a
+ * fraction of the reach a wall opening gets — see
+ * {@link FloorplanCardConfig.skylightDrop} for why it is stated against the
+ * reach and not in plan units.
+ *
+ * 0.55 puts the patch a bit over half a room's depth downwind of the roof
+ * light at the reference sun, which is what an ordinary storey height looks
+ * like from above: far enough that you can see it is not simply a glowing
+ * hole, near enough that the patch and the skylight still read as belonging
+ * to each other.
+ */
+export const SKYLIGHT_DROP = 0.55;
+
+/**
+ * How far the patch spreads past the skylight's own rectangle before the
+ * light has died to nothing, as a multiple of its half-sides.
+ *
+ * The same trick the beams use ({@link SUN_ACROSS}): the polygon is drawn out
+ * to here and the falloff reaches zero at exactly the same place, so what
+ * bounds the patch is the light giving out rather than the edge of a shape.
+ * Drawn at its true size with a gradient inside it, a skylight patch had a
+ * hard rectangular border with the wall shadows visibly cutting corners off
+ * it — the flat far edge issue #206 is about, in two dimensions instead of
+ * one.
+ *
+ * 2.1 is a little over twice the patch, which is about as far as light spills
+ * off a bright rectangle before it stops being visible against the floor. It
+ * is the outer half of a pair: the patch itself is painted by
+ * {@link SKYLIGHT_CORE}, and this only carries what escapes past its edge.
+ */
+export const SKYLIGHT_SPREAD = 2.1;
+
+/**
+ * The other half of that: how far the **core** gradient reaches, as a multiple
+ * of the patch's half-sides.
+ *
+ * A patch of sun on a floor has an edge. That is the one place a skylight
+ * genuinely parts company with the beams, and it is worth being explicit
+ * about because the beams' rule is the opposite: a shaft of light through a
+ * window has no edge — it fades along its length — so its outline is drawn
+ * past the point the light has died and you never see a straight cut. A patch
+ * is not a shaft. It is a rectangle of sun lying on the floor, and being able
+ * to see that it is a *rectangle* is the whole of what makes it read as a roof
+ * light rather than as a lamp someone left on.
+ *
+ * So the core is painted on the rectangle itself, with the ellipse
+ * **circumscribing** it rather than inscribed: √2 is what reaches the corners,
+ * and the little over is what keeps them from going out entirely. The patch is
+ * then evenly lit corner to corner, and its edge is its own outline.
+ *
+ * What keeps that edge from being a hard cut is the halo underneath, at
+ * {@link SKYLIGHT_SPREAD} — the light spilling past the patch, which is what a
+ * bright rectangle on a floor actually does to the floor around it. One
+ * gradient could not do both: bright to the edge and soft past it are opposite
+ * instructions to the same curve, which is why the first attempt at this drew
+ * an oval and read as a glow.
+ */
+export const SKYLIGHT_CORE = 1.5;
+
+/**
+ * A usable drop fraction: {@link cssNumber}'s coercion, then bounded.
+ *
+ * Zero is allowed here, unlike {@link sunReachFraction}'s lower bound, and it
+ * means something real: a sun directly overhead drops its patch straight down
+ * the shaft, so the light lands on the floor exactly under the skylight. That
+ * is a picture, not a bug — where a reach of zero is a beam with no length,
+ * which draws nothing at all.
+ *
+ * The ceiling is what keeps a typo from throwing the patch off the plan
+ * entirely, which for a skylight is the failure that looks most like the
+ * feature being broken: the roof light is right there, and its light is
+ * nowhere.
+ */
+export function skylightDropFraction(value: unknown): number {
+  return Math.max(0, Math.min(4, cssNumber(value, SKYLIGHT_DROP)));
+}
+
+/**
+ * A skylight's ceiling height, as a multiple of an ordinary one — see
+ * {@link Opening.ceilingHeight}.
+ *
+ * Clamped rather than merely defaulted, and the lower bound is not zero: a
+ * ceiling of no height is a skylight lying on the floor, and it would put the
+ * patch of light exactly on top of the symbol, where it reads as the drawing
+ * having gone wrong rather than as a very low roof.
+ */
+export function skylightCeilingHeight(o: Pick<Opening, "ceilingHeight">): number {
+  const raw = o.ceilingHeight;
+  if (typeof raw !== "number" || !Number.isFinite(raw)) return 1;
+  return Math.max(0.1, Math.min(8, raw));
+}
+
+/**
+ * The half-sides of the patch a skylight lays on the floor, along and across
+ * its own axis.
+ *
+ * The patch is the **same size as the opening**, and that is not an
+ * approximation — it is what parallel light does. A horizontal rectangle
+ * projected onto a horizontal floor by parallel rays is that rectangle moved,
+ * congruent whatever the angle: only its *position* depends on the sun. That
+ * is why a skylight needs no swept polygon and no reach along the light the
+ * way a wall opening does, and why {@link skylightPatchPolygon} is four
+ * corners of arithmetic rather than a sweep.
+ *
+ * `clear` narrows it across, not along, because that is the way the blind
+ * travels — down the pane — and it is drawn doing exactly that. On a wall
+ * opening the shutter is edge-on and the plan can only say up or down; here
+ * you are looking straight at it, so half a blind is visibly half a blind and
+ * the light has to agree with the picture.
+ *
+ * Only half of that agreement lives here. Narrowing says *how much* light gets
+ * through; it does not say **where on the glass**, and a roof light never
+ * narrows from both sides — see {@link skylightPatchCenter}, which slides the
+ * patch to the edge that is still clear.
+ */
+export function skylightPatchHalfSides(
+  o: Pick<Opening, "type" | "length" | "width">,
+  clear = 1,
+): { along: number; across: number } {
+  const f = Math.max(0, Math.min(1, clear));
+  return { along: Math.abs(o.length) / 2, across: (skylightWidth(o) * f) / 2 };
+}
+
+/**
+ * Where a skylight's patch of light lands: the skylight, moved along the light
+ * by however far it falls on the way down.
+ *
+ * `drop` is that distance in plan units, and the caller works it out from the
+ * reach, which already carries the sun's height — see
+ * {@link FloorplanCardConfig.skylightDrop}. A patch two storeys up slides
+ * twice as far, which is {@link skylightCeilingHeight}'s whole job.
+ */
+export function skylightPatchCenter(
+  o: Pick<Opening, "x" | "y" | "type" | "length" | "width" | "angle" | "flipV" | "ceilingHeight">,
+  dir: { x: number; y: number },
+  drop: number,
+  /**
+   * How much of the pane is clear, 0..1. Below 1 the patch also slides
+   * **across** — see below.
+   */
+  clear = 1,
+): AreaPoint {
+  const d = drop * skylightCeilingHeight(o);
+  // …and across, toward whichever edge of the glass is still clear.
+  //
+  // This is the half of "the light has to agree with the picture" that the
+  // first version missed. It narrowed the patch and left it centred, but
+  // nothing about a roof light narrows from both sides: the blind comes down
+  // from the head edge and the sash foreshortens toward the same edge, so what
+  // is still open is always the strip at the *far* edge. Centred, a patch
+  // under a blind three-quarters down sat mostly beneath the slats — the plan
+  // drawing light coming through the part it had just drawn covered.
+  //
+  // The clear strip runs from `-halfW + covered` to `+halfW`, so its middle is
+  // `covered / 2` off centre, which is `halfW × (1 − clear)`. `flipV` turns the
+  // symbol over and takes the head edge with it, so the offset turns too.
+  const f = Math.max(0, Math.min(1, clear));
+  const across = (skylightWidth(o) / 2) * (1 - f) * (o.flipV ? -1 : 1);
+  // The opening's own +y in plan: its across-axis, before the light is
+  // considered at all. The drop and this are independent — one is where the
+  // sun puts the light, the other is where on the glass the light got in.
+  const rad = (o.angle * Math.PI) / 180;
+  return {
+    x: o.x + dir.x * d - Math.sin(rad) * across,
+    y: o.y + dir.y * d + Math.cos(rad) * across,
+  };
+}
+
+/**
+ * The patch of light a skylight admits: its own rectangle, moved to where the
+ * light lands and grown by {@link SKYLIGHT_SPREAD} so the falloff, not this
+ * outline, is what ends it.
+ *
+ * Rotated by the skylight's own `angle` rather than aligned to the sun,
+ * because a translation does not turn anything: a roof light set square to the
+ * house lays a patch square to the house at every hour of the day. Aligning it
+ * to the light was the first thing tried and it looked wrong in a way that
+ * took a while to name — the patch swung round through the afternoon like a
+ * searchlight, when what it should do is slide.
+ *
+ * `grow` is 1 for the patch itself and {@link SKYLIGHT_SPREAD} for the halo
+ * spilling past it — the same four corners at two sizes, so the two can never
+ * disagree about where the light is.
+ */
+export function skylightPatchPolygon(
+  o: Pick<
+    Opening,
+    "type" | "x" | "y" | "length" | "width" | "angle" | "flipV" | "ceilingHeight"
+  >,
+  dir: { x: number; y: number },
+  drop: number,
+  clear = 1,
+  grow = 1,
+): AreaPoint[] {
+  const c = skylightPatchCenter(o, dir, drop, clear);
+  const { along, across } = skylightPatchHalfSides(o, clear);
+  const rad = (o.angle * Math.PI) / 180;
+  const ux = Math.cos(rad) * along * grow;
+  const uy = Math.sin(rad) * along * grow;
+  const vx = -Math.sin(rad) * across * grow;
+  const vy = Math.cos(rad) * across * grow;
+  return [
+    { x: c.x - ux - vx, y: c.y - uy - vy },
+    { x: c.x + ux - vx, y: c.y + uy - vy },
+    { x: c.x + ux + vx, y: c.y + uy + vy },
+    { x: c.x - ux + vx, y: c.y - uy + vy },
+  ];
+}
+
+/**
  * How far the light from `o` actually travels before a wall stops it, capped
  * at `max`.
  *
@@ -3717,10 +6170,12 @@ export function sunReachScale(elevation: unknown): number {
  * - a **shutter** that is all the way down stops everything, whatever the
  *   glass says — that is what a shutter is for, and a window behind a closed
  *   one is as dark as a wall;
- * - **glass** admits its whole gap however its sash is sitting, which is the
- *   reason this cannot reuse the lamp rule ({@link wallsLightPassesThrough}'s
- *   `openAmount`) unchanged: that one asks whether there is a *hole*, and a
- *   closed window is not a hole;
+ * - **clear glass** ({@link openingGlassIsClear}) admits its whole gap however
+ *   its sash is sitting, which is the reason this cannot reuse the lamp rule
+ *   ({@link wallsLightPassesThrough}'s `openAmount`) unchanged: that one asks
+ *   whether there is a *hole*, and a closed window is not a hole. A roller
+ *   shutter bound as the window's own entity is not clear glass, which is why
+ *   this asks that helper rather than {@link openingIsGlazed} directly;
  * - anything **opaque** admits exactly as far as it is open.
  *
  * Feed it a clear fraction rather than a raw `amount` ({@link
@@ -3728,7 +6183,7 @@ export function sunReachScale(elevation: unknown): number {
  * travel a leaf has is not the gap it clears.
  */
 export function openingSunFraction(
-  o: Pick<Opening, "type" | "glazed" | "sunlight">,
+  o: Pick<Opening, "type" | "glazed" | "sunlight" | "motion">,
   amount: number,
   /** How far the external shutter is open, or `undefined` when none is bound. */
   shutter?: number,
@@ -3738,7 +6193,26 @@ export function openingSunFraction(
   // however open, however glazed (issue #177).
   if (o.sunlight === false) return 0;
   if (shutter !== undefined && shutter <= 0) return 0;
-  if (openingIsGlazed(o)) return 1;
+  // A skylight is the one opening whose blind you see face-on, so it is the
+  // one whose blind can be half down on the plan. Everything above is a wall
+  // opening seen edge-on: however far its shutter has travelled, the drawing
+  // can only say up or down, so the light says the same. Here the slats are
+  // drawn across the pane at exactly the fraction the cover reports, and a
+  // patch that ignored that would contradict a picture the viewer is looking
+  // straight at. `openingSunFraction` is what narrows the patch, so the two
+  // stay one number rather than two that have to be kept in step.
+  //
+  // It asks `openingGlassIsClear` rather than `openingIsGlazed` for the reason
+  // that helper was extracted: one rule to be right rather than two to keep in
+  // step. The two answers happen to coincide here — a skylight's motion is
+  // pinned to `awning`, so the roll-up exception can never fire on one — and
+  // that is exactly why the shared question is the one worth asking. A rule
+  // that agrees today and is reached by its own route is a rule that drifts.
+  if (openingIsSkylight(o)) {
+    const pane = openingGlassIsClear(o) ? 1 : Math.max(0, Math.min(1, amount));
+    return pane * (shutter === undefined ? 1 : Math.max(0, Math.min(1, shutter)));
+  }
+  if (openingGlassIsClear(o)) return 1;
   return Math.max(0, Math.min(1, amount));
 }
 
@@ -3748,7 +6222,7 @@ export function openingSunFraction(
  * light in" is the question most callers are actually asking.
  */
 export function openingAdmitsSun(
-  o: Pick<Opening, "type" | "glazed" | "sunlight">,
+  o: Pick<Opening, "type" | "glazed" | "sunlight" | "motion">,
   amount: number,
   shutter?: number,
 ): boolean {
@@ -3756,13 +6230,59 @@ export function openingAdmitsSun(
 }
 
 /**
- * Whether an opening is glass. A window is, by definition; a door is not,
- * unless it says so — which patio and French doors do. They are drawn as
+ * Whether an opening is glass. A window is, by definition, and so is a
+ * skylight — a roof window is glazed or it is a hole in your roof. A door is
+ * not, unless it says so — which patio and French doors do. They are drawn as
  * doors because that is how they swing, and treating them as opaque left the
  * sunniest side of a house dark: every one of them is a wall of glass.
+ *
+ * Overridable in both directions on a skylight, and the direction that matters
+ * is `false`. It is what makes a roof **hatch** — a loft door, a smoke vent, a
+ * lantern with a solid flap — behave the way its owner expects: light only
+ * while it is actually open. Glazed, the sash makes no difference to the
+ * light and only the blind over it does, which is the truth about a velux and
+ * a surprise to anyone who bound the sash expecting a switch.
  */
 export function openingIsGlazed(o: Pick<Opening, "type" | "glazed">): boolean {
-  return o.glazed ?? o.type === "window";
+  // A passage is not, whatever it says: there is nothing in it to be glass
+  // (issue #309). It lets all the light through anyway, as a hole.
+  if (openingIsPassage(o)) return false;
+  return o.glazed ?? o.type !== "door";
+}
+
+/**
+ * Whether an opening's glass should be read as **clear whatever its sash is
+ * doing** — the one rule behind both natural and artificial light, so the two
+ * cannot drift apart.
+ *
+ * Glass admits its whole gap open or shut. That is the whole of the rule for
+ * an ordinary window or a patio door, and it is why neither {@link
+ * openingSunFraction} nor {@link glowClearFraction} can simply reuse {@link
+ * openingClearFraction}: that one asks whether there is a *hole*, and a closed
+ * window is not a hole.
+ *
+ * The exception is a **roll-motion** window. A roller shutter bound as the
+ * opening's own entity (an auto-detected `device_class`, see {@link
+ * openingFromDeviceClass}) is a covering standing in for the glass behind it,
+ * not the glass itself. Glazed by the same default every window gets, it would
+ * otherwise read as always-clear no matter how far down it actually is,
+ * defeating the one thing binding it was for.
+ *
+ * Both light paths ask this same question, because `glazed` means one thing —
+ * is this opening glass — and the sun and a lamp passing through it is that
+ * one fact read twice, not two rules that happen to agree. They diverged
+ * before this existed: a roller shutter closed over a window stopped a lamp's
+ * pool and let the midday sun straight through.
+ *
+ * **Known gap.** The covering test is `motion`, which is the only signal that
+ * survives to render time. A blind, shade or curtain defaults to `slide`
+ * rather than `roll` ({@link openingFromDeviceClass}), so a closed one still
+ * reads as clear glass to both layers. Fixing that needs a covering flag of
+ * its own on {@link Opening} rather than a motion the drawing also depends on,
+ * which is a change of its own.
+ */
+export function openingGlassIsClear(o: Pick<Opening, "type" | "glazed" | "motion">): boolean {
+  return openingIsGlazed(o) && openingMotion(o) !== "roll";
 }
 
 /** The two ends of an opening's gap, in plan coordinates. */
@@ -3774,6 +6294,22 @@ function openingEnds(o: Opening): [AreaPoint, AreaPoint] {
     { x: o.x - hx, y: o.y - hy },
     { x: o.x + hx, y: o.y + hy },
   ];
+}
+
+/**
+ * A railing as the gap the sun comes in by: an opening spanning it end to end.
+ * Only its position, length and angle are read — it is never asked how far it
+ * is open, since a railing is always clear.
+ */
+function railingGap(w: Wall): Opening {
+  return {
+    id: w.id,
+    type: "window",
+    x: (w.x1 + w.x2) / 2,
+    y: (w.y1 + w.y2) / 2,
+    length: Math.hypot(w.x2 - w.x1, w.y2 - w.y1),
+    angle: (Math.atan2(w.y2 - w.y1, w.x2 - w.x1) * 180) / Math.PI,
+  };
 }
 
 /**
@@ -3854,6 +6390,71 @@ export function sunLightDirection(
   azimuth?: unknown,
 ): { x: number; y: number } {
   return planDirection(sunBearingOf(cfg, azimuth) + 180, cfg.north ?? 0);
+}
+
+/**
+ * Which way the light travels on a **vertical section** (issue #414): a floor
+ * drawn as a cut through the building, sky at the top of the canvas and the
+ * ground at the bottom, seen looking toward the compass bearing `facing`.
+ *
+ * A plan only needs the sun's bearing, because its canvas is the ground: the
+ * height of the sun shows up as how far a patch carries, not which way it
+ * points. A section turns that round. Its canvas is upright, so the sun's
+ * height *is* the direction — a noon sun comes down steeply, an evening one
+ * nearly level — and its bearing only decides from which side, and how
+ * steeply the light looks once it is flattened onto the drawing. Treated as a
+ * plan, a section was lit as if the sun stood at the top of the page and
+ * swung left and right through the day.
+ *
+ * The light vector is the sun's direction reversed, projected onto the
+ * drawing: right is the bearing a quarter turn clockwise from `facing`, down
+ * is down. A sun straight behind or in front of the viewer has no sideways
+ * part left, so its light falls straight down the page.
+ */
+export function sectionLightDirection(
+  facing: number,
+  bearing: number,
+  elevation: number,
+): { x: number; y: number } {
+  const rad = (deg: number) => (deg * Math.PI) / 180;
+  // Clear of the horizon, where the light would run flat along the floor and
+  // never reach it, and of the zenith, where it would not matter which side.
+  const e = rad(Math.max(1, Math.min(89, elevation)));
+  const x = -Math.cos(e) * Math.sin(rad(bearing - facing));
+  const y = Math.sin(e);
+  const len = Math.hypot(x, y);
+  return { x: x / len, y: y / len };
+}
+
+/**
+ * The sun's light direction for a floor, plan or section, and whether its
+ * reach should still be shortened by the elevation.
+ *
+ * On a section the elevation is already in the angle (see
+ * {@link sectionLightDirection}), so the reach is left alone — scaling it too
+ * would count the sun's height twice. A pinned sun on a section keeps
+ * {@link SUN_REACH_REF} as its height, the same mid-morning sun the pinned
+ * reach already describes; a live one with no readable elevation does too.
+ */
+export function floorSunLight(
+  cfg: Pick<FloorplanCardConfig, "north" | "sunBearing">,
+  floor: Pick<Floor, "sectionFacing"> | undefined,
+  azimuth?: unknown,
+  elevation?: unknown,
+): { dir: { x: number; y: number }; scaleReach: boolean } {
+  const facing = sectionFacingOf(floor);
+  if (facing === undefined) return { dir: sunLightDirection(cfg, azimuth), scaleReach: true };
+  const height = sunIsPinned(cfg) ? SUN_REACH_REF : (liveSunAttribute(elevation) ?? SUN_REACH_REF);
+  return {
+    dir: sectionLightDirection(facing, sunBearingOf(cfg, azimuth), height),
+    scaleReach: false,
+  };
+}
+
+/** The bearing a section floor looks toward, or undefined for a plan. */
+export function sectionFacingOf(floor: Pick<Floor, "sectionFacing"> | undefined): number | undefined {
+  const f = floor?.sectionFacing;
+  return typeof f === "number" && Number.isFinite(f) ? f : undefined;
 }
 
 /** A segment swept along the light: the shape both a beam and a shadow are. */
@@ -3944,11 +6545,37 @@ export interface SunlightOptions {
    */
   strength?: number;
   /**
+   * How much of that light reaches the floor as direct sun, 0..1 — what the
+   * clouds leave of it (see {@link sunThroughCloud}). Default 1.
+   *
+   * It fades the patches and the holes they cut in the shade, and leaves the
+   * shade itself alone. That is the difference from `strength`: clouds hide
+   * the sun, they do not lift the shade it left. Scaling the shade with them
+   * made an overcast plan read *brighter* than a sunny one — the shade went
+   * with the sun, and nothing darker came in its place.
+   */
+  direct?: number;
+  /**
    * How far the light carries, as a fraction of the plan's shorter side.
    * Defaults to {@link SUN_REACH}; the card scales it by the sun's height
    * (see {@link sunReachScale}).
    */
   reach?: number;
+  /**
+   * How far a **skylight's** patch slides from the skylight, as a fraction of
+   * the reach. Defaults to {@link SKYLIGHT_DROP}; see
+   * {@link FloorplanCardConfig.skylightDrop} for why it is stated that way.
+   */
+  drop?: number;
+  /**
+   * The plan's railings. They are not in the `walls` handed to
+   * {@link renderSunlight} — the sun goes over them — but they are where it
+   * comes in: each one admits light along its whole length, as a gap that is
+   * always clear. Without them a balcony behind a railing stayed dark while
+   * the glass door at its back lit the room beyond, the sun having come over
+   * the railing for the door and nowhere else.
+   */
+  railings?: readonly Wall[];
   light?: string;
   /**
    * `null` draws the light without darkening anything else — the patches
@@ -3967,7 +6594,11 @@ export function renderSunlight(
   id: string,
   opts: SunlightOptions,
 ): SVGTemplateResult | typeof nothing {
-  const { dir, openAmount, shutterOpen, strength = 1 } = opts;
+  const { dir, openAmount, shutterOpen, strength = 1, railings = [] } = opts;
+  const direct =
+    typeof opts.direct === "number" && Number.isFinite(opts.direct)
+      ? Math.max(0, Math.min(1, opts.direct))
+      : 1;
   const paint = {
     light: opts.light ?? SUN_LIGHT_COLOR,
     // `?? ` would swallow the explicit null that means "no shade at all".
@@ -3992,6 +6623,79 @@ export function renderSunlight(
   const clear = (o: Opening) => openingSunFraction(o, openAmount(o), shutterOpen(o));
   const blockers = wallsLightPassesThrough(walls, openings, clear);
   const shadowPolys = blockers.map((w) => sunShadowPolygon(w, dir, reach));
+  // How far a skylight's patch slides from the skylight before it reaches the
+  // floor. Off the same reach as everything else, so it carries the sun's
+  // height for free — see FloorplanCardConfig.skylightDrop.
+  const drop = reach * skylightDropFraction(opts.drop);
+  /**
+   * The walls that can shade a **skylight's** patch: the ones downwind of it
+   * along the light, and only those.
+   *
+   * This is the one place the sun does something different to a hole in a
+   * ceiling than to a hole in a wall, and it is not a refinement — without it
+   * the feature does not work at all. A wall opening's light starts *at* a
+   * wall, so every wall in the plan is fair game to shade it and the one
+   * global shadow mask does the job. A skylight's light starts at the ceiling,
+   * which is to say above every wall in the house: a wall standing between the
+   * roof light and the sun cannot shade it, because at that wall's position
+   * the ray was still outside the building, over the roof. Only after the ray
+   * has passed through the glass is it below ceiling height and so blockable —
+   * and being below ceiling height, a full-height wall then blocks it
+   * completely. Downwind or nothing; there is no half-answer.
+   *
+   * Handed the global shadows instead, a velux with a partition a couple of
+   * metres upwind of it lost its patch entirely, which is the arrangement
+   * almost every real roof light is in.
+   *
+   * A wall straddling the skylight — part upwind, part downwind — is **cut**
+   * at the skylight's own along-light coordinate, and only the downwind piece
+   * casts. Taking the whole wall instead was the first version, on the
+   * argument that the error was confined to a wedge behind the upwind half
+   * that the patch was never going to land in. That argument is wrong, and
+   * wrong in the ordinary case rather than a corner one: a room's perimeter
+   * walls all run *past* a skylight rather than stopping at it, so every one
+   * of the four had a far end projecting downwind and every one of them was
+   * taken whole. Their shadows then swept the floor from the wrong side, and a
+   * roof light near its own outside wall lost the patch it should have laid —
+   * measured, not guessed: at `ceilingHeight` 0.6 the patch centre sat inside
+   * the shadow of the wall two metres *upwind* of it.
+   */
+  const downwindShadows = (o: Opening): string[] => {
+    // Swept far enough to actually reach this skylight's patch, rather than
+    // reused from the plan's own shadows. Those are `reach` long, which is the
+    // distance a *beam* carries; the patch sits `drop x ceilingHeight` from
+    // the skylight, and past about two and a half storeys that is beyond the
+    // end of the sweep. The polygon was still there, so a test asking whether
+    // the mask had one passed — while the wall shaded nothing and the patch
+    // lay in full sun on the far side of it. The editor's slider goes to 4.
+    //
+    // The extra half-diagonal covers the patch's own corners: the centre
+    // being inside a shadow is not enough when the rectangle around it is what
+    // gets painted.
+    const span = drop * skylightCeilingHeight(o) + Math.hypot(o.length, skylightWidth(o)) / 2;
+    const reachFor = Math.max(span, reach);
+    const out: string[] = [];
+    for (const w of blockers) {
+      const s1 = (w.x1 - o.x) * dir.x + (w.y1 - o.y) * dir.y;
+      const s2 = (w.x2 - o.x) * dir.x + (w.y2 - o.y) * dir.y;
+      if (Math.max(s1, s2) <= 0) continue;
+      // The piece of it that is actually downwind. Whole when both ends are;
+      // otherwise cut where the wall crosses the skylight's own along-light
+      // coordinate, which is where the ray stops being outside the building.
+      let cut = w;
+      if (Math.min(s1, s2) < 0) {
+        const t = s1 / (s1 - s2);
+        const mx = w.x1 + (w.x2 - w.x1) * t;
+        const my = w.y1 + (w.y2 - w.y1) * t;
+        cut =
+          s1 > 0
+            ? { ...w, x2: mx, y2: my }
+            : { ...w, x1: mx, y1: my };
+      }
+      out.push(polyPoints(sunShadowPolygon(cut, dir, reachFor)));
+    }
+    return out;
+  };
   // Only the openings the sun actually shines on are sources — see
   // {@link sunReachesOpening}, which asks it of the *uncut* walls. Testing the
   // cut ones (which is what standing in a shadow polygon amounts to) made a
@@ -4011,36 +6715,118 @@ export function renderSunlight(
   // Each beam keeps the opening it came from: the fade runs from that
   // opening's own centre along the light, so every patch dims over its own
   // length rather than sharing one gradient across the plan.
-  const beams = openings.map((o, i) => {
-    if (!(clear(o) > 0 && sunReachesOpening(o, walls, dir))) return undefined;
+  // Railings stand in the way here, and only here. Light that reached a door
+  // over a railing is the railing's beam, carried on through the door's gap —
+  // the door is not a second sun, any more than a doorway behind a window is
+  // (#177 / #178). Counted as a source too, it lit the room beyond twice.
+  const sourceWalls = railings.length ? [...walls, ...railings] : walls;
+  /** The beam through a gap in a wall — an opening's, or a railing's — clear by `f`. */
+  const gapBeam = (
+    o: Opening,
+    ids: { lightId: string; shadeId: string; fadeId: string; shadowMaskId: string; clipId: string },
+    f: number,
+  ) => {
+    if (!sunReachesOpening(o, sourceWalls, dir)) return undefined;
     // How far the light gets before a wall stops it. The falloff is measured
     // against this, so a patch is faint by the time it ends however deep or
     // shallow the room is.
-    const along = sunTravelDistance(o, dir, walls, reach);
+    const along = sunTravelDistance(o, dir, blockers, reach);
     // …and how wide it is, measured across the light rather than along the
     // wall: a gap seen obliquely admits a narrower beam than its own length.
     const [ga, gb] = openingEnds(o);
     const gx = gb.x - ga.x;
     const gy = gb.y - ga.y;
-    const width = Math.abs(gx * dir.y - gy * dir.x) * clear(o);
+    const width = Math.abs(gx * dir.y - gy * dir.x) * f;
     // Half of it, because the gradient below is scaled by *semi*-axes: the
     // ellipse reaches `across` from the beam's middle, and the beam only has
     // half its width to give on each side (issue #206).
     const halfWidth = width / 2;
     return {
+      ...ids,
+      sky: false,
       // The outline runs past the falloff, so the ellipse is what bounds the
       // patch and never the polygon's flat far edge.
-      points: polyPoints(sunBeamPolygon(o, dir, along + o.length, clear(o))),
+      points: polyPoints(sunBeamPolygon(o, dir, along + o.length, f)),
       cx: o.x,
       cy: o.y,
       along,
       across: Math.max(1, halfWidth * SUN_ACROSS),
       angle: (Math.atan2(dir.y, dir.x) * 180) / Math.PI,
+      // A beam has no edge to soften — it fades along its own length — so it
+      // has no second polygon, and no shadow set of its own either: the wall
+      // openings all share the one global shadow mask.
+      haloPoints: "",
+      halo: undefined as undefined | { cx: number; cy: number; angle: number; along: number; across: number },
+      haloLightId: "",
+      haloShadeId: "",
+      shadows: [] as string[],
+    };
+  };
+  const beams = openings.map((o, i) => {
+    const ids = {
       lightId: `${id}-b${i}`,
       shadeId: `${id}-s${i}`,
       fadeId: `${id}-f${i}`,
+      shadowMaskId: `${id}-k${i}`,
+      clipId: `${id}-c${i}`,
     };
+    const f = clear(o);
+    if (!(f > 0)) return undefined;
+    // A skylight is never asked whether the sun reaches it. Nothing in a floor
+    // plan stands between a roof and the sky — that test is about which façade
+    // the sun is on, and a skylight is on none of them. It is also the reason
+    // a skylight has no `sunlight: false` case worth worrying about beyond the
+    // one every opening has: it is a source whenever it is glass and the blind
+    // is not down, at every hour the sun is up.
+    if (openingIsSkylight(o)) {
+      const c = skylightPatchCenter(o, dir, drop, f);
+      const half = skylightPatchHalfSides(o, f);
+      // The skylight's own rotation, not the light's: a translation turns
+      // nothing, so the patch stays square to the house all day.
+      const at = (grow: number) => ({
+        cx: c.x,
+        cy: c.y,
+        angle: o.angle,
+        along: Math.max(1, half.along * grow),
+        across: Math.max(1, half.across * grow),
+      });
+      return {
+        ...ids,
+        sky: true,
+        // Its own rectangle, moved — not a sweep. See skylightPatchPolygon.
+        // Twice: the patch at its true size, and the halo spilling past it,
+        // which is what keeps the edge from being a hard cut. See
+        // SKYLIGHT_CORE for why one gradient cannot do both jobs.
+        points: polyPoints(skylightPatchPolygon(o, dir, drop, f)),
+        haloPoints: polyPoints(skylightPatchPolygon(o, dir, drop, f, SKYLIGHT_SPREAD)),
+        // The core's own ellipse rides on the record itself, so the shared
+        // gradient helper reads a skylight exactly as it reads a beam.
+        ...at(SKYLIGHT_CORE),
+        halo: at(SKYLIGHT_SPREAD),
+        haloLightId: `${id}-h${i}`,
+        haloShadeId: `${id}-hs${i}`,
+        shadows: downwindShadows(o),
+      };
+    }
+    // An opening in a railing adds nothing: the railing's own beam below
+    // already covers its whole length, and a second one over the same gap
+    // drew that stretch of floor twice as bright as the rest of the balcony.
+    if (railings.some((w) => pointWallDist(o.x, o.y, w) <= OPENING_ON_WALL_EPS)) return undefined;
+    return gapBeam(o, ids, f);
   });
+  // The railings after the openings, under ids of their own: numbered in with
+  // the openings, adding a window would renumber every railing's gradient —
+  // the stale-paint-server failure the comment above is about.
+  const railingBeams = railings.map((w, j) =>
+    gapBeam(railingGap(w), {
+      lightId: `${id}-rb${j}`,
+      shadeId: `${id}-rs${j}`,
+      fadeId: `${id}-rf${j}`,
+      shadowMaskId: `${id}-rk${j}`,
+      clipId: `${id}-rc${j}`,
+    }, 1),
+  );
+  beams.push(...railingBeams);
   if (!beams.some((b) => b !== undefined)) return nothing;
   const shadows = shadowPolys.map(polyPoints);
   const pad = WALL_THICKNESS;
@@ -4072,15 +6858,44 @@ export function renderSunlight(
   //
   // It reaches zero at the far end, so nothing bounds the patch except the
   // light giving out — and the flanks dim too, because SUN_ACROSS is under 1.
+  //
+  // The two families fade differently, because they are different shapes. A
+  // **beam** is long and thin and genuinely dims along its length, so it gives
+  // up most of its strength in the first half — that is what a shaft of light
+  // through a window looks like from above. A **skylight patch** is a
+  // rectangle of even light with a soft edge, so it holds nearly full strength
+  // out to its own outline and does all its fading in the halo beyond: the
+  // rectangle's edges land around two thirds, its corners faint, which is what
+  // reads as a soft-cornered rectangle rather than as a plain oval.
   const fade = (
-    b: { fadeId: string; cx: number; cy: number; along: number; across: number; angle: number },
+    b: { cx: number; cy: number; along: number; across: number; angle: number },
     gid: string,
     color: string,
+    kind: "beam" | "core" | "halo" = "beam",
+    // Scales every stop — how deep a hole this cuts when it is drawn into the
+    // shade mask, which is how clouds thin a patch there too.
+    depth = 1,
   ) => svg`<radialGradient id=${gid} gradientUnits="userSpaceOnUse" cx="0" cy="0" r="1"
               gradientTransform=${`translate(${b.cx} ${b.cy}) rotate(${b.angle}) scale(${b.along} ${b.across})`}>
-          <stop offset="0" stop-color=${color} stop-opacity="1" />
-          <stop offset="0.45" stop-color=${color} stop-opacity="0.55" />
-          <stop offset="1" stop-color=${color} stop-opacity="0" />
+          ${
+            kind === "core"
+              ? // Even, corner to corner: the ellipse circumscribes the
+                // rectangle, so what ends this patch is the rectangle's own
+                // outline. See SKYLIGHT_CORE.
+                svg`<stop offset="0" stop-color=${color} stop-opacity=${depth} />
+          <stop offset="0.66" stop-color=${color} stop-opacity=${0.92 * depth} />
+          <stop offset="1" stop-color=${color} stop-opacity=${0.62 * depth} />`
+              : kind === "halo"
+                ? // …and the spill past it, which is what keeps that outline
+                  // from reading as a cut. Never full strength: it is the
+                  // light around the patch, not the patch.
+                  svg`<stop offset="0" stop-color=${color} stop-opacity=${0.5 * depth} />
+          <stop offset="0.48" stop-color=${color} stop-opacity=${0.38 * depth} />
+          <stop offset="1" stop-color=${color} stop-opacity="0" />`
+                : svg`<stop offset="0" stop-color=${color} stop-opacity=${depth} />
+          <stop offset="0.45" stop-color=${color} stop-opacity=${0.55 * depth} />
+          <stop offset="1" stop-color=${color} stop-opacity="0" />`
+          }
         </radialGradient>`;
   // Only built when it is going to be used: the shade mask is the one that
   // needs every beam *and* every shadow, so declining the shade halves the
@@ -4093,13 +6908,43 @@ export function renderSunlight(
            back wherever a wall stands in one. The order is the whole logic. -->
       <mask id=${shadeId} maskUnits="userSpaceOnUse" x=${x} y=${y} width=${w} height=${h}>
         ${cover("#fff")}
-        ${beams.map((b) => (b ? fade(b, b.shadeId, "#000") : nothing))}
         ${beams.map((b) =>
-          b
+          b ? fade(b, b.shadeId, "#000", b.sky ? "core" : "beam", direct) : nothing
+        )}
+        ${beams.map((b) =>
+          b && b.halo ? fade(b.halo, b.haloShadeId, "#000", "halo", direct) : nothing
+        )}
+        ${beams.map((b) =>
+          b && !b.sky
             ? svg`<polygon points=${b.points} fill=${`url(#${b.shadeId})`} />`
             : nothing
         )}
         ${shadows.map((p) => shadowPoly(p, "#fff"))}
+        <!-- Skylights come after the wall shade has been put back, each with
+             only its OWN downwind walls restored over it. Every other wall in
+             the plan is upwind of the roof light and so cannot shade it — see
+             downwindShadows above.
+             Each one is CLIPPED to its own halo, and that is what keeps them
+             from interfering. Unclipped, a roof light's white restoration ran
+             the whole width of the canvas and landed on whatever a *later*
+             skylight had already punched — so a partition upwind of the lower
+             of two roof lights shaded it anyway, by being downwind of the
+             upper one, and swapping the two round in the openings array
+             changed the drawing.
+             Clipped, a skylight contributes nothing outside its own light, so
+             the only arrangement left where array order decides anything is
+             two patches genuinely overlapping — which is one roof light
+             shining through another's floor, and has no right answer to get
+             wrong. -->
+        ${beams.map((b) =>
+          b && b.sky
+            ? svg`<g clip-path=${`url(#${b.clipId})`}>
+                <polygon points=${b.haloPoints} fill=${`url(#${b.haloShadeId})`} />
+                <polygon points=${b.points} fill=${`url(#${b.shadeId})`} />
+                ${b.shadows.map((p) => shadowPoly(p, "#fff"))}
+              </g>`
+            : nothing
+        )}
       </mask>`;
   return svg`
     <defs>
@@ -4109,6 +6954,29 @@ export function renderSunlight(
         ${cover("#fff")}
         ${shadows.map((p) => shadowPoly(p, "#000"))}
       </mask>
+      <!-- The halo rectangle of each skylight, so its contribution to the
+           shade mask above can be confined to its own light. Same reason the
+           masks below are per-skylight: what one roof light does is nobody
+           else's business. -->
+      ${beams.map((b) =>
+        b && b.sky
+          ? svg`<clipPath id=${b.clipId} clipPathUnits="userSpaceOnUse">
+              <polygon points=${b.haloPoints} />
+            </clipPath>`
+          : nothing
+      )}
+      <!-- …and one per skylight, carrying its downwind walls alone. A mask
+           each rather than a shared one because "downwind" is measured from
+           the roof light, so no two skylights have the same answer. -->
+      ${beams.map((b) =>
+        b && b.sky
+          ? svg`<mask id=${b.shadowMaskId} maskUnits="userSpaceOnUse"
+                      x=${x} y=${y} width=${w} height=${h}>
+              ${cover("#fff")}
+              ${b.shadows.map((p) => shadowPoly(p, "#000"))}
+            </mask>`
+          : nothing
+      )}
     </defs>
     <g class="fp-sunlight">
       ${
@@ -4118,19 +6986,99 @@ export function renderSunlight(
             style=${`fill:${cssColorOr(paint.shade, SUN_SHADE_COLOR)};`}
             opacity=${SUN_SHADE * strength} mask=${`url(#${shadeId})`} />`
       }
-      <g mask=${`url(#${shadowId})`} opacity=${SUN_PATCH_OPACITY * strength}>
+      ${beams.map((b) =>
+        b
+          ? fade(b, b.lightId, cssColorOr(paint.light, SUN_LIGHT_COLOR), b.sky ? "core" : "beam")
+          : nothing
+      )}
+      ${beams.map((b) =>
+        b && b.halo
+          ? fade(b.halo, b.haloLightId, cssColorOr(paint.light, SUN_LIGHT_COLOR), "halo")
+          : nothing
+      )}
+      <g mask=${`url(#${shadowId})`} opacity=${SUN_PATCH_OPACITY * strength * direct}>
         ${beams.map((b) =>
-          b
-            ? fade(b, b.lightId, cssColorOr(paint.light, SUN_LIGHT_COLOR))
-            : nothing
-        )}
-        ${beams.map((b) =>
-          b
+          b && !b.sky
             ? svg`<polygon class="fp-sunbeam" points=${b.points}
                             fill=${`url(#${b.lightId})`} />`
             : nothing
         )}
       </g>
+      <!-- Each roof light through a mask of its own, carrying the walls
+           downwind of it and no others — the reason spelled out above. -->
+      ${beams.map((b) =>
+        b && b.sky
+          ? svg`<g mask=${`url(#${b.shadowMaskId})`} opacity=${SUN_PATCH_OPACITY * strength * direct}>
+              <polygon class="fp-sunbeam fp-skylight-halo" points=${b.haloPoints}
+                       fill=${`url(#${b.haloLightId})`} />
+              <polygon class="fp-sunbeam fp-skylight-patch" points=${b.points}
+                       fill=${`url(#${b.lightId})`} />
+            </g>`
+          : nothing
+      )}
+    </g>`;
+}
+
+/**
+ * Whether Home Assistant is showing its dark theme. `themes.darkMode` is the
+ * resolved answer — "auto" already settled against the device — but it is
+ * newer than the helper library's types, hence the cast.
+ */
+export function hassDarkMode(hass: unknown): boolean {
+  return !!(hass as { themes?: { darkMode?: boolean } } | undefined)?.themes?.darkMode;
+}
+
+/**
+ * Which background image a floor shows, and how, in light or dark mode
+ * (issue #366). A dark image of its own wins; otherwise the light one, inverted
+ * if asked. A floor with only a dark image shows nothing in light mode.
+ */
+export function floorImage(
+  floor: Pick<Floor, "image" | "imageDark" | "imageInvertDark">,
+  dark: boolean
+): { href: string; filter?: string } | undefined {
+  if (dark && floor.imageDark) return { href: floor.imageDark };
+  if (!floor.image) return undefined;
+  // invert() alone would turn a red radiator cyan; turning the hue back round
+  // keeps colours roughly what they were while light and dark swap.
+  if (dark && floor.imageInvertDark) return { href: floor.image, filter: "invert(1) hue-rotate(180deg)" };
+  return { href: floor.image };
+}
+
+/**
+ * Render direct sunlight & building wall shadows cast on outdoor floors (isOutdoor: true).
+ */
+export function renderOutdoorSunlight(
+  walls: readonly Wall[],
+  width: number,
+  height: number,
+  id: string,
+  opts: SunlightOptions,
+): SVGTemplateResult | typeof nothing {
+  const { dir, strength = 1 } = opts;
+  const direct =
+    typeof opts.direct === "number" && Number.isFinite(opts.direct)
+      ? Math.max(0, Math.min(1, opts.direct))
+      : 1;
+  if (strength <= 0) return nothing;
+
+  const reach = Math.min(width, height) * sunReachFraction(opts.reach);
+  const shadeColor = opts.shade === undefined ? SUN_SHADE_COLOR : opts.shade;
+  if (shadeColor === null) return nothing;
+
+  const shadowPolys = walls.map((w) => ({
+    poly: polyPoints(sunShadowPolygon(w, dir, reach)),
+    thickness: wallThickness(w.thickness),
+  }));
+  if (shadowPolys.length === 0) return nothing;
+
+  const opacity = SUN_SHADE * strength * direct;
+
+  return svg`
+    <g class="fp-sunlight fp-outdoor-sunlight" id=${id}>
+      ${shadowPolys.map((s) =>
+        svg`<polygon class="fp-outdoor-shadow" points=${s.poly} fill=${cssColorOr(shadeColor, SUN_SHADE_COLOR)} opacity=${opacity} stroke=${cssColorOr(shadeColor, SUN_SHADE_COLOR)} stroke-width=${s.thickness} />`
+      )}
     </g>`;
 }
 
@@ -4186,6 +7134,9 @@ export function renderWallMask(
         <rect x=${-pad} y=${-pad} width=${width + pad * 2} height=${height + pad * 2}
               fill="white" />
         ${openings.map((o) => {
+          // Nothing to cut: a skylight stands in no wall, and one drawn over
+          // one would rub a hole in it that no symbol then fills.
+          if (openingIsSkylight(o)) return nothing;
           const half = o.length / 2;
           return svg`<rect x=${o.x - half} y=${o.y - cutH / 2}
                            width=${o.length} height=${cutH} fill="black"
@@ -4198,7 +7149,7 @@ export function renderWallMask(
 /**
  * Arithmetic-mean centroid of a polygon's vertices. Not an exact
  * center-of-mass for a non-convex shape, but that precision isn't needed
- * here — it's only used for name-label placement and marquee/click
+ * here — it's only used for approximate editor positions and marquee/click
  * hit-testing (see `elementsInRect` in editor-geometry.ts).
  */
 export function polygonCentroid(points: readonly AreaPoint[]): { x: number; y: number } {
@@ -4208,56 +7159,45 @@ export function polygonCentroid(points: readonly AreaPoint[]): { x: number; y: n
 }
 
 /**
- * The Area on this floor whose `name` matches a room-presence entity's state
- * (e.g. Bermuda BLE trilateration's per-device `sensor.*_area`, which reads
- * back the HA Area's own display name) — case-insensitively, since "Office"
- * from the sensor and "office" typed into the plan should still agree.
+ * Area-weighted centroid — the polygon's centre of *mass* by the shoelace
+ * formula — or undefined when the polygon encloses no area (fewer than three
+ * points, or all of them collinear), where the quantity is not defined.
  *
- * `undefined` for a state that doesn't name any Area on this floor: unset,
- * `unknown`/`unavailable`, "not_home", or an area that belongs to a
- * *different* floor of the same plan. The caller (`FloorItem.roomEntity`)
- * treats that as "hide the device" rather than falling back to a stale
- * position — see the field's own doc comment for why.
+ * Winding does not matter: signed area appears in both the numerator and the
+ * denominator, so a clockwise polygon and its counter-clockwise twin return
+ * the same point.
  */
-export function areaByRoomState(
-  areas: readonly Area[] | undefined,
-  state: string | undefined
-): Area | undefined {
-  if (!state) return undefined;
-  const needle = state.trim().toLowerCase();
-  if (!needle) return undefined;
-  return areas?.find((a) => a.name?.trim().toLowerCase() === needle);
+function polygonAreaCentroid(points: readonly AreaPoint[]): { x: number; y: number } | undefined {
+  if (points.length < 3) return undefined;
+  let twiceArea = 0;
+  let x = 0;
+  let y = 0;
+  for (let i = 0, j = points.length - 1; i < points.length; j = i++) {
+    const pi = points[i]!;
+    const pj = points[j]!;
+    const cross = pj.x * pi.y - pi.x * pj.y;
+    twiceArea += cross;
+    x += (pj.x + pi.x) * cross;
+    y += (pj.y + pi.y) * cross;
+  }
+  if (twiceArea === 0) return undefined;
+  return { x: x / (3 * twiceArea), y: y / (3 * twiceArea) };
+}
+
+/**
+ * Centre room labels by floor area, rather than the number of vertices on each
+ * side. Keep the previous placement when the area centroid is outside a concave
+ * room or the polygon has no area. This fallback does not guarantee an interior
+ * label for every concave polygon.
+ */
+export function areaLabelPoint(points: readonly AreaPoint[]): { x: number; y: number } {
+  const centroid = polygonAreaCentroid(points);
+  if (centroid && pointInPolygon(points, centroid.x, centroid.y)) return centroid;
+  return polygonCentroid(points);
 }
 
 /** Neutral (unzoomed) result of {@link areaZoomTransform} — identity view. */
 export const IDENTITY_ZOOM: AreaZoomTransform = { scale: 1, txPercent: 0, tyPercent: 0 };
-
-/**
- * Layer a manual zoom multiplier on top of whatever frame the plan is
- * already showing — identity, `fitFloor`'s fit, or a tapped room (Marco's
- * fork, card-level zoom controls). `multiplier` `1` returns `zoom` unchanged.
- *
- * Re-derives the pan so the *same point* stays centered after the extra
- * zoom, rather than re-centering on the canvas origin: `zoom.txPercent` was
- * `50 - zoom.scale * cxFrac * 100` for whatever center `areaZoomTransform`
- * picked, so `cxFrac * 100 = (50 - zoom.txPercent) / zoom.scale`, and at the
- * new scale that same fraction gives the new percent. Simplifies to
- * `50 - multiplier * (50 - zoom.txPercent)`, which needs neither the
- * original points nor the original scale.
- *
- * Deliberately doesn't re-clamp to the plan's edges the way
- * {@link areaZoomTransform} does for its own scale — this is a user turning
- * a dial, not an automatic frame, so panning to the edge and a little past
- * is normal use rather than a bug to guard against.
- */
-export function applyManualZoom(zoom: AreaZoomTransform, multiplier: number): AreaZoomTransform {
-  if (multiplier === 1) return zoom;
-  return {
-    scale: zoom.scale * multiplier,
-    txPercent: 50 - multiplier * (50 - zoom.txPercent),
-    tyPercent: 50 - multiplier * (50 - zoom.tyPercent),
-  };
-}
 
 /**
  * {@link areaZoomTransform} tuning for `fitFloor` (Marco's fork): a looser
@@ -4307,23 +7247,60 @@ export function areaZoomTransform(
   points: readonly AreaPoint[],
   w: number,
   h: number,
-  rot: PlanRotation,
+  rot: number,
   padFrac = 0.15,
-  maxScale = 4
+  maxScale = MAX_AREA_ZOOM_FIT,
+  /**
+   * A room's own zoom, overriding the fit (issue #222). Undefined keeps the
+   * fitted scale, which is every room that has not asked for something else.
+   * Pass it through {@link resolveAreaZoom} rather than raw config.
+   */
+  explicitScale?: number,
+  /**
+   * The frame the plan is displayed in (issue #261). Under the isometric
+   * view the room is framed where it is drawn — where its projected outline
+   * lands — rather than where it sits on the flat plan. Absent means flat.
+   */
+  frame?: DisplayFrame
 ): AreaZoomTransform {
   if (!points.length) return IDENTITY_ZOOM;
-  const rotated = points.map((p) => rotatePlanPoint(p.x, p.y, w, h, rot));
-  const d = rotatedCanvasSize(w, h, rot);
+  const rd = rotatedCanvasSize(w, h, rot);
+  const f: DisplayFrame = frame ?? { w: rd.w, h: rd.h, projection: "plan", wallHeight: 0 };
+  const rotated = points.map((p) => {
+    const r = rotatePlanPoint(p.x, p.y, w, h, rot);
+    return projectPlanPoint(r.x, r.y, f);
+  });
+  const d = projectedCanvasSize(f);
   const xs = rotated.map((p) => p.x);
   const ys = rotated.map((p) => p.y);
-  const minX = Math.min(...xs);
-  const maxX = Math.max(...xs);
-  const minY = Math.min(...ys);
-  const maxY = Math.max(...ys);
+  let minX = Math.min(...xs);
+  let maxX = Math.max(...xs);
+  let minY = Math.min(...ys) - (f.projection === "iso" ? f.wallHeight : 0);
+  let maxY = Math.max(...ys);
+  if (f.projection === "iso" && f.orbitSpan !== undefined) {
+    // Keep a focused room at one scale throughout its orbit, just like the
+    // whole floor. Its enclosing circle fits even at the widest midway angle.
+    const left = Math.min(...points.map((p) => p.x));
+    const right = Math.max(...points.map((p) => p.x));
+    const top = Math.min(...points.map((p) => p.y));
+    const bottom = Math.max(...points.map((p) => p.y));
+    const centre = rotatePlanPoint((left + right) / 2, (top + bottom) / 2, w, h, rot);
+    const at = projectPlanPoint(centre.x, centre.y, f);
+    const bounds = projectedCanvasSize({ ...f, padding: 0,
+      orbitSpan: Math.SQRT2 * Math.hypot(right - left, bottom - top) });
+    minX = at.x - bounds.w / 2;
+    maxX = at.x + bounds.w / 2;
+    minY = at.y - (bounds.h - f.wallHeight) / 2 - f.wallHeight;
+    maxY = at.y + (bounds.h - f.wallHeight) / 2;
+  }
   const pad = Math.max(maxX - minX, maxY - minY) * padFrac;
   const bw = Math.max(maxX - minX + pad * 2, 1);
   const bh = Math.max(maxY - minY + pad * 2, 1);
-  const scale = Math.max(1, Math.min(maxScale, Math.min(d.w / bw, d.h / bh)));
+  // The room's own zoom wins over the fit when it has one: the fit is a guess
+  // at a good framing, and this is someone saying the guess was wrong.
+  // Centring is unaffected — this sets how close, not where (issue #222).
+  const fitted = Math.max(1, Math.min(maxScale, Math.min(d.w / bw, d.h / bh)));
+  const scale = explicitScale ?? fitted;
   // A non-finite input (NaN/Infinity coordinates from a hand-edited config)
   // must never reach the style sink: --fp-inv-zoom:NaN invalidates the whole
   // custom property, and .item's transform is built from it, so every device
@@ -4394,7 +7371,62 @@ export function floorContentBounds(floor: Floor): AreaPoint[] | null {
   for (const a of floor.areas ?? []) {
     pts.push(...a.points);
   }
+  for (const r of floor.roofs ?? []) {
+    pts.push(...r.points);
+  }
   return pts.length ? pts : null;
+}
+
+/**
+ * A room's configured zoom, clamped, or `undefined` when it has none and the
+ * fit should stand (issue #222).
+ *
+ * Below 1 is clamped **to 1**, not honoured and not refused: it would zoom
+ * *out* past the whole plan, which is what the zoom-out button is for, and 1
+ * is the nearest thing to it that means anything. A non-finite value is the
+ * one case that does fall back to the fit, on the same reasoning as {@link
+ * areaZoomTransform}'s own guard — a NaN scale reaches a style sink and takes
+ * the overlay's centring down with it.
+ */
+export function resolveAreaZoom(a: Pick<Area, "zoom">): number | undefined {
+  const raw = a.zoom;
+  if (typeof raw !== "number" || !Number.isFinite(raw)) return undefined;
+  return Math.max(1, Math.min(MAX_AREA_ZOOM, raw));
+}
+
+/**
+ * What the overlay counter-scales by while the plan is zoomed — the value
+ * behind `--fp-inv-zoom` (issue #222).
+ *
+ * `1 / zoomScale` is the counter-scale that holds the overlay at the size it
+ * has at full plan, which is what zooming has always done. `zoomedOverlayScale`
+ * multiplies that, so 1 keeps today's behaviour exactly and 1.5 draws every
+ * badge, label and tracker half again as large *while zoomed only*.
+ *
+ * Unzoomed it returns 1 rather than the multiplier: the setting is about the
+ * zoomed view, and applying it at full plan would resize every plan that set
+ * it the moment it was set. A non-finite or non-positive multiplier is
+ * ignored for the same reason the transform guards its own scale — this value
+ * lands in a custom property that the badge transform is built from.
+ *
+ * `auto` is the multiplier nobody can write down: the zoom itself. Badges then
+ * scale with the drawing, so they are bigger by exactly the factor the room
+ * was zoomed by and no more — which is the one setting that makes a device
+ * easier to read without crowding its neighbours any worse than the full plan
+ * already did. A fixed number cannot express it, because the fitted zoom is a
+ * property of each room's shape: the same 2 that suits a small bathroom
+ * overshoots a living room that only zooms 1.3x, and overshooting is what
+ * makes badges overlap.
+ */
+export function zoomedOverlayScale(zoomScale: number, multiplier?: number | "auto"): number {
+  if (!Number.isFinite(zoomScale) || zoomScale <= 1) return 1;
+  // Cancel the counter-scale entirely: the overlay rides the zoom transform.
+  if (multiplier === "auto") return 1;
+  const m =
+    typeof multiplier === "number" && Number.isFinite(multiplier) && multiplier > 0
+      ? multiplier
+      : DEFAULT_ZOOMED_OVERLAY_SCALE;
+  return (1 / zoomScale) * m;
 }
 
 /**
@@ -4455,13 +7487,43 @@ export function renderDeadSpace(
                       fill-opacity=${DEAD_SPACE_HATCH_OPACITY} stroke="none" />`;
 }
 
+export function outdoorZoneDefaultColor(kind?: OutdoorZoneKind): string | undefined {
+  switch (kind) {
+    case "lawn":
+      return "#4CAF50";
+    case "patio":
+      return "#9E9E9E";
+    case "pool":
+      return "#2196F3";
+    case "terrace":
+      return "#A1887F";
+    case "driveway":
+      return "#607D8B";
+    case "garden":
+      return "#8BC34A";
+    case "courtyard":
+      return "#D7CCC8";
+    default:
+      return undefined;
+  }
+}
+
 /**
  * A room's translucent fill polygon, with no stroke of its own — the outline
  * is a separate pass, drawn above the walls by {@link renderAreaBorder}.
  * `color`/`opacity` are config-supplied style values, so they go through the
  * same injection allowlist as every other color/number field (see css-safe.ts).
+ *
+ * `rest` is the automatic room tint (`roomTints: auto`, see room-tints.ts):
+ * what an uncoloured room rests at instead of the accent. It never applies to a
+ * room with its own `color` — the caller passes none for one — and a live fill
+ * still wins over it, so state colouring and `highlight` behave as before.
  */
-export function renderArea(a: Area, liveColor?: string): SVGTemplateResult {
+export function renderArea(
+  a: Area,
+  liveColor?: string,
+  rest?: { color: string; opacity: number }
+): SVGTemplateResult {
   const pts = a.points.map((p) => `${p.x},${p.y}`).join(" ");
   // `liveColor` has already been through the allowlist by areaColor(). When it
   // is present the area is "live" and `highlight` decides whether that color
@@ -4469,7 +7531,14 @@ export function renderArea(a: Area, liveColor?: string): SVGTemplateResult {
   const liveFill = liveColor !== undefined && (a.highlight ?? "fill") !== "border";
 
   // activeOpacity is a fill concern, so it only applies when the fill is live.
-  const opacity = liveFill ? a.activeOpacity ?? a.opacity : a.opacity;
+  // A room's own colour always beats a tint, whatever the caller passed, and
+  // so does an outdoor zone's default colour: a lawn stays lawn green.
+  const zoneColor = outdoorZoneDefaultColor(a.zoneKind);
+  const tint = a.color || zoneColor ? undefined : rest;
+  const opacity = liveFill ? a.activeOpacity ?? a.opacity : tint ? tint.opacity : a.opacity;
+  // A tint is a library constant built by roomTintFill, not config, so it
+  // needs no allowlist pass; the room's own colour still goes through one.
+  const restFill = tint ? tint.color : cssColorOr(a.color, zoneColor ?? SKIN_ACCENT);
 
   // Stroke stays pinned off rather than omitted: this element is reused across
   // live/rest updates, and stating it keeps the fill pass unable to draw an
@@ -4477,7 +7546,7 @@ export function renderArea(a: Area, liveColor?: string): SVGTemplateResult {
   return svg`<polygon class="fp-area" data-id=${cssIdent(a.id) ?? nothing}
                        data-entity=${cssEntityId(a.entity) ?? nothing}
                        points=${pts}
-                       fill=${liveFill ? liveColor : cssColorOr(a.color, SKIN_ACCENT)}
+                       fill=${liveFill ? liveColor : restFill}
                        fill-opacity=${cssNumber(opacity, DEFAULT_AREA_OPACITY)}
                        stroke="none"
                        stroke-width="0" />`;
@@ -4595,6 +7664,73 @@ export function renderFurniture(
 }
 
 /**
+ * The piece as it stands right now (issue #196). A symbol with an `extend`
+ * — the awning, the curtain — is drawn at its config size only when fully
+ * extended; otherwise the moving side shrinks toward its start edge, down to
+ * the symbol's `min`, and the centre moves with it so that edge stays put on
+ * the wall. Every other piece, and one with no entity, comes back unchanged:
+ * an unbound awning draws extended, which is also how the editor shows it.
+ *
+ * The cover's position is read the way a shutter's is ({@link shutterAmount}),
+ * so a dropout reads as a closed cover rather than a guess: an awning draws
+ * retracted, and a curtain (`open: "retracted"`) draws fully across.
+ * `invert` turns the position round (issue #410) but never the dropout.
+ */
+export function shownFurniture(
+  f: Furniture,
+  state: { state: string; attributes?: Record<string, unknown> } | undefined,
+  catalog: SymbolCatalog = BUILTIN_SYMBOLS,
+): Furniture {
+  const ext = findSymbol(catalog, f.type)?.extend;
+  if (!ext || !f.entity) return f;
+  const open = shutterAmount(state, f.invert === true);
+  const out = ext.open === "extended" ? open : 1 - open;
+  const k = ext.min + (1 - ext.min) * out;
+  if (k >= 1) return f;
+  const full = ext.axis === "w" ? f.w : f.h;
+  const shift = (full * (1 - k)) / 2;
+  // In the piece's own frame: toward the far edge along the moving axis. A
+  // mirrored piece starts from the right, so a curtain can gather either way.
+  const lx = ext.axis === "w" ? (f.hand === "left" ? -shift : shift) : 0;
+  const ly = ext.axis === "h" ? shift : 0;
+  const rad = ((f.angle ?? 0) * Math.PI) / 180;
+  return {
+    ...f,
+    x: f.x - (lx * Math.cos(rad) - ly * Math.sin(rad)),
+    y: f.y - (lx * Math.sin(rad) + ly * Math.cos(rad)),
+    ...(ext.axis === "w" ? { w: full * k } : { h: full * k }),
+  };
+}
+
+/**
+ * The piece as it is drawn right now, as one or more parts. A curtain with
+ * `hand: center` is a pair that meets in the middle and gathers at both ends
+ * (issue #196): each half is the same curtain, half as wide, gathering at its
+ * own end. Everything else is the single piece {@link shownFurniture} gives.
+ * Both halves keep the piece's id, so they stay one thing to tap and to style.
+ */
+export function shownPieces(
+  f: Furniture,
+  state: { state: string; attributes?: Record<string, unknown> } | undefined,
+  catalog: SymbolCatalog = BUILTIN_SYMBOLS,
+): Furniture[] {
+  if (f.hand !== "center" || findSymbol(catalog, f.type)?.extend?.axis !== "w") {
+    return [shownFurniture(f, state, catalog)];
+  }
+  const q = f.w / 4;
+  const rad = ((f.angle ?? 0) * Math.PI) / 180;
+  const half = (side: -1 | 1): Furniture => ({
+    ...f,
+    x: f.x + side * q * Math.cos(rad),
+    y: f.y + side * q * Math.sin(rad),
+    w: f.w / 2,
+    // The left half gathers at the left end, the right half mirrored at the right.
+    hand: side < 0 ? "right" : "left",
+  });
+  return [shownFurniture(half(-1), state, catalog), shownFurniture(half(1), state, catalog)];
+}
+
+/**
  * Concentric pulsing rings for presence/movement devices. When `active`, the rings
  * animate (CSS keyframes `fp-ripple`, defined in each component's styles); when idle
  * only the faint center dot shows.
@@ -4603,14 +7739,30 @@ export function renderRipple(
   active: boolean,
   color: string,
   sizePx: number,
+  direction: number,
+  width: number,
   rings = 3,
   scale: OverlayScale = "fixed"
 ): TemplateResult {
+  function wrapAngle(value: number): number {
+    return ((value % 360) + 360) % 360
+  }
+  function clamp(value: number, min: number, max: number): number {
+    return Math.max(Math.min(value, max), min);
+  }
+
   const size = overlayLength(cssNumber(sizePx, DEFAULT_RIPPLE_SIZE), scale);
+
+  // direction gets wrapped, since 0° and 360° are actually the same
+  const direction_ = wrapAngle(cssNumber(direction, DEFAULT_RIPPLE_DIRECTION));
+
+  // width gets clamped, since a width of 0° and 360° is not the same and should not wrap
+  const width_ = clamp(cssNumber(width, DEFAULT_RIPPLE_WIDTH), 0, 360);
+
   return html`
     <div
       class="ripple ${active ? "active" : ""}"
-      style="width:${size};height:${size};--fp-ripple-color:${cssColorOr(color, SKIN_ACCENT)};"
+      style="width:${size};height:${size};--fp-ripple-color:${cssColorOr(color, SKIN_ACCENT)};--fp-ripple-direction:${direction_};--fp-ripple-width:${width_}"
     >
       <span class="dot"></span>
       ${Array.from(
@@ -4628,7 +7780,7 @@ export function trackerSensorReading(
 ): number | null {
   if (!entity || !states) return null;
   const raw = states[entity]?.state;
-  if (raw == null || raw === "unavailable" || raw === "unknown") return null;
+  if (raw == null || isSensorOutage(raw)) return null;
   const n = Number(raw);
   return Number.isFinite(n) ? n : null;
 }
@@ -4797,4 +7949,20 @@ export function snapToWall(
     }
   }
   return best;
+}
+
+/** The layer and overlay entities and whether any layer follows the sun (for the watch list). */
+export function lightLayerWatch(floor: Pick<Floor, "lightLayers" | "overlays">): { entities: string[]; sun: boolean } {
+  const entities: string[] = [];
+  let sun = false;
+  const all = [...(floor.lightLayers ?? [])];
+  for (const o of floor.overlays ?? []) {
+    if (o?.entity) entities.push(o.entity);
+    all.push(...(o?.lightLayers ?? []));
+  }
+  for (const l of all) {
+    if (l?.entity) entities.push(l.entity);
+    if (l && (l.sun === "sky" || l.sun === "moon" || typeof l.sun === "number")) sun = true;
+  }
+  return { entities, sun };
 }

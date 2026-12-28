@@ -1,7 +1,13 @@
 # Furniture symbols
 
 Every glyph the card draws lives in this directory, one JSON file per symbol. Adding a new
-one is adding a file — no code, no build step, no entry in a list somewhere else.
+one is adding a file — no code and no build step. Keep the symbol catalogue in step with the
+`FurnitureType` union in [`src/types.ts`](../src/types.ts), which is what a hand-written
+config autocompletes against. Add the id there and to the expected catalogues in
+`src/symbols.test.ts` and `src/symbol-model.test.ts`. Run both `src/symbols.test.ts` and
+`src/render.test.ts` when adding or changing a symbol. The rendering/default-size checks
+automatically cover every shipped symbol through `BUILTIN_SYMBOLS`; do not replace that with
+a manual list.
 
 **A symbol is geometry, not markup.** It is a list of primitives with numeric attributes,
 and the card builds the SVG elements itself. Nothing here is ever parsed as markup, which
@@ -19,7 +25,8 @@ there is no `<script>`, no `on*` handler, no `javascript:` href, and no colour t
   "keywords": ["couch", "settee"],   // search only — "couch" should find this
   "size": { "w": 170, "h": 72 },     // default size when someone places it
   "viewBox": [0, 0, 100, 100],       // optional; this is the default
-  "footprint": "rect",               // optional; "ellipse" for a round-bodied piece
+  // "footprint" is accepted for compatibility but unused: the light mask
+  // follows the symbol's own geometry now.
   "parts": [
     { "rect": [0, 0, 100, 100], "rx": 5.555556, "role": "body" },
     { "line": [0, 30, 100, 30] },
@@ -90,19 +97,221 @@ without doing anything.
 numeric `width`, `opacity`, `fillOpacity` or `dash` to override the role — see `rug.json`,
 which is a `body` at `0.08` with a dashed outline.
 
+## Pieces that move with a cover
+
+An awning or a curtain follows a `cover` entity's position (issue #196). Two optional keys
+say how, and both are numbers or fixed words, like everything else here:
+
+```jsonc
+"extend": { "axis": "h", "min": 0.06, "open": "extended" },
+"elevation": { "from": 0.74, "to": 0.78 }
+```
+
+- **`extend`**: the piece's `w × h` is its fully extended size. `axis` is the side that moves:
+  `h` grows away from the top edge, and `w` grows away from the left edge (the right edge once
+  the piece is mirrored with `hand: left`). `min` is the fraction left when fully retracted.
+  `open` says which way an open cover goes: an awning opens `extended`, a curtain opens
+  `retracted`. A piece with no entity bound draws at full size, which is also how the editor
+  shows it. On a `w` piece, `hand: center` draws a pair that meets in the middle: each half
+  gathers at its own end.
+- **`elevation`**: where the piece sits in the 3D view, as fractions of the wall height,
+  instead of standing on the floor. An awning is a sheet under the eaves.
+
+See `awning.json` and `curtain.json`.
+
 ## Drawing one
 
 1. Copy the closest existing file and change the numbers. Most glyphs are under a dozen parts.
-2. Try it without a PR: paste the JSON into **Project → Custom symbols** in the editor. It
+2. Try it without a PR: paste the JSON into **Project → Symbols** in the editor. It
    lands in your card's `symbols:` block and shows up in the picker beside the built-ins.
-3. When it looks right, drop it here as `<id>.json` and open a pull request.
+3. When it looks right, drop it here as `<id>.json`, add the id to the `FurnitureType`
+   union in `src/types.ts` and the expected catalogue in `src/symbols.test.ts`. Run
+   `npm test -- src/symbols.test.ts src/render.test.ts`, then open a pull request.
 
 Check it at its default size *and* stretched: a glyph can be right by the numbers and wrong
-on screen. `npm run ha` (see the [main README](../README.md#local-home-assistant)) gets you
+on screen. `npm run ha` (see [`docker/README.md`](../docker/README.md)) gets you
 an editor to drop it into and resize.
+
+### Generating one with an AI assistant
+
+You can ask an AI assistant to generate a symbol from a description or a top-down photo or
+screenshot, then paste the result straight into **Project → Symbols**.
+
+Use a current frontier model with reasoning (and image input if you attach a photo or sketch) —
+smaller or older models often struggle with symmetric coordinates and strict JSON geometry.
+Expect one or two short follow-up tweaks after previewing the result in the editor.
+
+Copy this prompt and fill in the first two lines:
+
+```text
+Create a custom furniture symbol JSON for the Home Assistant Easy Floorplan card.
+
+Item: [describe the item, or attach a top-down photo/screenshot]
+Approximate real-world size (cm): [width x depth, e.g. 185 x 440]
+
+Output ONLY valid JSON (no markdown fences, no comments, no trailing commas) matching this schema:
+- Required top-level keys:
+  - "id": letters, digits, "-" and "_" only (no spaces)
+  - "name": short display label
+  - "category": one of "living", "bedroom", "kitchen", "bath", "utility", "other"
+  - "keywords": array of up to 12 search words
+  - "size": { "w": <width in cm>, "h": <depth in cm> }
+  - "viewBox": [0, 0, 100, 100]
+  - "parts": array of 2D primitives drawn top-down inside [0, 0, 100, 100] (origin top-left)
+- Allowed 2D primitives (numeric attributes only — no SVG d-strings, no arc "A" commands, no colours):
+  - { "line": [x1, y1, x2, y2] }
+  - { "rect": [x, y, w, h], "rx": <optional corner radius> }
+  - { "circle": [cx, cy, r] }
+  - { "ellipse": [cx, cy, rx, ry] }
+  - { "polygon": [[x, y], ...] }
+  - { "polyline": [[x, y], ...] }
+  - { "path": [["M", x, y], ["L", x, y], ["Q", cx, cy, x, y], ["C", cx1, cy1, cx2, cy2, x, y], ["Z"]] }
+    (must start with "M"; absolute M, L, Q, C, Z only — flatten arcs to Q or C)
+  - { "repeat": <1..64>, "step": [dx, dy], "part": { <one primitive, not nested> } }
+- Styling: never specify colours; set "role" to one of "body" (outer filled outline), "line" (main
+  detail), "thin" (secondary detail), "detail" (quieter detail), "hint" (light texture), "solid"
+  (filled accent). Optional numeric overrides: "width", "opacity", "fillOpacity", "dash".
+- Drawing rules:
+  - Keep it clean, symmetric where appropriate, and readable at 40 px wide (~8–25 parts).
+  - Always use a closed shape (rect, circle, ellipse, polygon, or path ending in ["Z"]) with
+    "role": "body" as the outermost contour so the card's lighting mask works properly.
+- Optional (delete this bullet if you only want 2D): also include "model3d" (version 1, units "cm",
+  "size": { "width", "depth", "height" }, "parts" of "box": [w, d, h], "cylinder": { "radius",
+  "height" }, or "extrude": { "polygon": [[x, y], ...], "height" } with optional "position":
+  [x, y, z] and optional "material": "glass"). Every extruded polygon must be strictly convex
+  (3–24 vertices, do not repeat the first vertex), all parts must fit inside the model size box,
+  and total expanded solids must be <= 64.
+```
+
+### Lighting
+
+If you create your own furniture, be careful which primitives you use for what. For the lighting mask to display correctly, always use at least a closed shape as the outermost line. For example, if you draw a hexagonal table, do not draw the outer lines as separate `line` objects, use a `polygon` instead.
 
 ## What gets merged
 
 Symbols that a lot of people would place. A fitted wardrobe, a kitchen island, a treadmill —
 things a floorplan needs. Keep it to one drawing per file, readable at 40 pixels wide, in the
 same flat line-art style as the rest, and give it keywords someone would actually search for.
+
+## Optional 3D models (version 1)
+
+`model3d` is an optional, declarative model used only in the standing isometric view
+when `furniture3d: true`. Existing plans retain the block rendering by default.
+The existing `parts`, `viewBox`, and `size.w/h` still define the 2D symbol, picker,
+footprint and glow mask. Missing, invalid or unsupported 3D models use the previous
+isometric block with the 2D glyph on top. Older readers ignore `model3d`.
+
+```json
+"model3d": {
+  "version": 1,
+  "units": "cm",
+  "size": { "width": 60, "depth": 60, "height": 180 },
+  "parts": [
+    { "box": [2, 30, 180], "position": [58, 0, 0] },
+    {
+      "repeat": 5,
+      "step": [0, 0, 42],
+      "part": {
+        "extrude": {
+          "polygon": [[0, 0], [60, 0], [60, 30], [30, 60], [0, 60]],
+          "height": 2
+        },
+        "position": [0, 0, 8]
+      }
+    }
+  ]
+}
+```
+
+Coordinates start at the footprint's top-left corner on the floor. X is width,
+Y is depth and Z points up. `position` defaults to `[0,0,0]` and locates the minimum
+corner of a box or cylinder; extrusion vertices are relative to that position.
+An optional `axes: {"up":"z"}` can make the convention explicit.
+
+Supported primitives:
+
+- `box: [width, depth, height]`.
+- `cylinder: {"radius": 10, "height": 30}`; twelve flat segments, centred at
+  `[radius, radius]` relative to its position.
+- `extrude: {"polygon": [[x,y], ...], "height": 2}`; a strictly convex footprint
+  with 3–24 vertices, without repeating the first vertex at the end.
+- `repeat`, `step` and `part` repeat one primitive. Nested repeats are rejected.
+
+Every part must fit inside the model size. All lengths are positive, coordinates
+are finite numbers, and a model expands to at most 64 solids. Concave, intersecting
+or degenerate polygons are rejected. Split concave furniture into convex parts.
+Materials inherit the furniture's resolved colour and skin. Optional
+`material: "glass"` gives a translucent approximation; other material names have
+no effect. No external textures, URLs, scripts or raw SVG are loaded.
+
+Horizontal dimensions follow the placed furniture's width and depth. Z uses the
+same scale as floor coordinates: heights are not compressed when resizing furniture.
+In **Project → Display**, select **3D isometric** to reveal the **3D furniture**
+switch. Enabling it reveals **Separate furniture cut height**; enabling that switch
+reveals the numeric **Furniture cut height** field (0–400 canvas units, default 180).
+
+```yaml
+view: 3d
+furniture3d: true
+furnitureSeparateSection: true
+furnitureSectionHeight: 180
+wallHeight: 60
+```
+
+Without a separate cut, the configured wall height remains the section plane.
+With a separate cut, only furniture uses `furnitureSectionHeight`; walls retain
+`wallHeight`. Parts above the plane are omitted, and crossing parts receive a flat
+top. A cut height of zero hides model geometry. Missing or invalid models continue
+to use the previous block at its usual wall-relative height. The canvas reserves
+space for visible models above low walls. Switching these options off preserves
+the saved cut height, and 2D rendering is unchanged.
+
+All but two of the built-in symbols have detailed 3D models. `awning` and `curtain`
+keep the block fallback. Tables are 80 cm; the stairs model is 220 cm tall.
+Heights still use the plan coordinate scale directly; automatic vertical scaling
+when resizing a furniture footprint is not part of these controls.
+
+All parts join the existing wall/opening depth ordering. This is an SVG solid
+renderer, not a mesh engine: complex interpenetrating solids and layered transparency
+are approximate. The supplied models are stylised silhouettes; heights not specified
+by a manufacturer are illustrative defaults, not measured product specifications.
+
+### Placed 3D height
+
+Each furniture item can optionally set `height3d` (shown as **3D height** in the editor).
+It scales the model's vertical positions and thicknesses to that total height in canvas units,
+independently of `w` and `h`. Scaling happens before the furniture cut height is applied.
+For example, `height3d: 100` scales a 200-high shelf to half height, including shelf spacing.
+Leave the field empty to retain `model3d.size.height`. Only finite values greater than zero
+and at most 10000 are accepted. This does not change the 2D symbol or enable 3D rendering;
+symbols without a 3D model retain their existing fallback rendering.
+
+### Elevated 3D models
+
+For `model3d`, `elevation.from` is the bottom offset in canvas units, independent
+of wall height. Use `elevation: { from: 100 }` to mount a model 100 units above
+the floor. Accepted offsets are finite numbers from 0 to 10000; omitted means 0.
+The model retains its authored height unless the placed furniture sets `height3d`.
+`elevation.to` is preserved when supplied, but is not used for detailed models.
+
+Compatibility note: a custom symbol with both `model3d` and a legacy fractional
+`elevation: { from: 0.2, to: 0.8 }` previously rendered its detailed model on the
+floor. It now uses an absolute bottom offset of **0.2 canvas units**, not 20% of
+the wall height. This is intentional: detailed models always use absolute mounting
+heights. Set `from: 0` (or a per-piece override of zero) to keep such a model on the
+floor. The fractional interval still applies to its block-rendering fallback.
+
+For example, a 70-high TV with `elevation: { from: 100 }` spans 100–170.
+Setting `height3d: 80` changes its top to 180 without moving its bottom.
+A separate cut at 130 clips it at 130; a cut at 100 hides it completely.
+Changing wall height or cut height never moves the mounting position.
+
+Symbols without a valid `model3d` retain the legacy wall-relative `from/to`
+interval for block rendering. A model's absolute `from` alone does not define
+that legacy interval; with detailed rendering off it uses the normal block
+fallback. The 2D drawing remains unchanged.
+
+### Per-piece mounting height
+
+See [Per-piece mounting height](../docs/elements.md#per-piece-mounting-height)
+for instance overrides and editor settings.

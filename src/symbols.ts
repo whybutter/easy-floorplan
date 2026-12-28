@@ -15,6 +15,7 @@
  * cannot smuggle a `url()` into a paint attribute.
  */
 import { nothing, svg, type SVGTemplateResult } from "lit";
+import { normalizeModel, type SymbolModel } from "./symbol-model";
 import { cssIdent } from "./css-safe";
 
 /** How a part is painted. Never a color — the renderer supplies that. */
@@ -66,9 +67,35 @@ export interface SymbolDef {
   size: { w: number; h: number };
   /** Authoring box: `[x, y, w, h]`, origin top-left. */
   viewBox: [number, number, number, number];
-  /** Shape the glow mask cuts for this piece (#106). */
+  /**
+   * Parsed for compatibility; the glow mask dims the symbol's own geometry
+   * now (#248), so this no longer shapes the mask (#106) and nothing reads it.
+   */
   footprint: "rect" | "ellipse";
   parts: SymbolPart[];
+  model3d?: SymbolModel;
+  /**
+   * A piece that grows and shrinks with a cover's position (issue #196) — an
+   * awning reaching out from the wall, a curtain drawn across a window. The
+   * piece's `w × h` is its fully extended size; `axis` is the side that moves,
+   * from the start edge (the top for `h`, the left for `w`, the right once
+   * mirrored). `min` is what is left when fully retracted, as a fraction, and
+   * `open` says which way an open cover goes: an awning opens out, a curtain
+   * opens away.
+   */
+  extend?: SymbolExtend;
+  /**
+   * For detailed models, from is the absolute bottom in canvas units; to is ignored.
+   * For block rendering, a valid from/to pair gives fractions of wall height, instead of
+   * standing on the floor (issue #196): an awning is a sheet under the eaves.
+   */
+  elevation?: { from: number; to?: number };
+}
+
+export interface SymbolExtend {
+  axis: "w" | "h";
+  min: number;
+  open: "extended" | "retracted";
 }
 
 export type SymbolCatalog = Readonly<Record<string, SymbolDef>>;
@@ -361,6 +388,7 @@ export function normalizeSymbol(
   const h = num(size.h);
   const vb = nums(r.viewBox, 4);
 
+  const model3d = normalizeModel(r.model3d);
   return {
     id,
     name: typeof r.name === "string" && r.name.trim() ? r.name.trim().slice(0, 60) : id,
@@ -376,7 +404,33 @@ export function normalizeSymbol(
     viewBox: vb && vb[2]! > 0 && vb[3]! > 0 ? (vb as [number, number, number, number]) : DEFAULT_VIEW_BOX,
     footprint: r.footprint === "ellipse" ? "ellipse" : "rect",
     parts,
+    ...(model3d ? { model3d } : {}),
+    ...(extendOf(r.extend) ? { extend: extendOf(r.extend) } : {}),
+    ...(elevationOf(r.elevation, !!model3d) ? { elevation: elevationOf(r.elevation, !!model3d) } : {}),
   };
+}
+
+/** `extend`, or nothing when it is not a usable one — never half of one. */
+function extendOf(raw: unknown): SymbolExtend | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const e = raw as Record<string, unknown>;
+  if (e.axis !== "w" && e.axis !== "h") return undefined;
+  const min = num(e.min);
+  return {
+    axis: e.axis,
+    min: min !== null && min >= 0 && min < 1 ? min : 0,
+    open: e.open === "retracted" ? "retracted" : "extended",
+  };
+}
+
+function elevationOf(raw: unknown, model = false): { from: number; to?: number } | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const e = raw as Record<string, unknown>;
+  const from = num(e.from);
+  const to = num(e.to);
+  if (model && from !== null && from >= 0 && from <= 10000) return { from, ...(to !== null ? { to } : {}) };
+  if (from === null || to === null || from < 0 || to > 1 || to <= from) return undefined;
+  return { from, to };
 }
 
 /**
@@ -520,8 +574,10 @@ function paint(style: PartStyle, color: string) {
   return { fill, stroke, style };
 }
 
-function partTemplate(p: SymbolPart, m: Mapper, color: string): SVGTemplateResult {
+function partTemplate(p: SymbolPart, m: Mapper, color: string, fillColor?: string): SVGTemplateResult {
   const { fill, stroke, style } = paint(p.style, color);
+  const fillC = fillColor ?? fill;
+
   // Omitted rather than defaulted: `opacity="1"` and `stroke-dasharray="none"`
   // on every part would triple the markup a large plan carries for no effect.
   const op = style.opacity < 1 ? style.opacity : nothing;
@@ -539,23 +595,23 @@ function partTemplate(p: SymbolPart, m: Mapper, color: string): SVGTemplateResul
       return svg`<rect x=${fmt(m.x(p.x))} y=${fmt(m.y(p.y))}
                        width=${fmt(m.sx(p.w))} height=${fmt(m.sy(p.h))}
                        rx=${p.rx > 0 ? fmt(m.len(p.rx)) : nothing}
-                       fill=${fill} fill-opacity=${fillOp}
+                       fill=${fillC} fill-opacity=${fillOp}
                        stroke=${stroke} stroke-width=${sw}
                        stroke-dasharray=${dash} opacity=${op} />`;
     case "circle":
       return svg`<circle cx=${fmt(m.x(p.cx))} cy=${fmt(m.y(p.cy))} r=${fmt(m.len(p.r))}
-                         fill=${fill} fill-opacity=${fillOp}
+                         fill=${fillC} fill-opacity=${fillOp}
                          stroke=${stroke} stroke-width=${sw} opacity=${op} />`;
     case "ellipse":
       return svg`<ellipse cx=${fmt(m.x(p.cx))} cy=${fmt(m.y(p.cy))}
                           rx=${fmt(m.sx(p.rx))} ry=${fmt(m.sy(p.ry))}
-                          fill=${fill} fill-opacity=${fillOp}
+                          fill=${fillC} fill-opacity=${fillOp}
                           stroke=${stroke} stroke-width=${sw} opacity=${op} />`;
     case "poly": {
       const pts = p.pts.map(([x, y]) => `${fmt(m.x(x))},${fmt(m.y(y))}`).join(" ");
       return p.closed
         ? svg`<polygon points=${pts}
-                       fill=${fill} fill-opacity=${fillOp}
+                       fill=${fillC} fill-opacity=${fillOp}
                        stroke=${stroke} stroke-width=${sw}
                        stroke-linejoin="round" opacity=${op} />`
         : svg`<polyline points=${pts} fill="none"
@@ -584,14 +640,20 @@ function partTemplate(p: SymbolPart, m: Mapper, color: string): SVGTemplateResul
 /**
  * A symbol's parts, drawn into a `w × h` box centered on the origin, in
  * `color`. The caller wraps them in the positioned group.
+ *
+ * `fillColor`, when given, overrides the fill — the light mask paints each
+ * piece black. Which parts fill at all is the caller's call: the mask dims
+ * only closed geometry (see {@link renderFurnitureMask}), and a stroke keeps
+ * `fill="none"` for itself because its role's fill opacity is 0.
  */
 export function renderSymbolParts(
   def: SymbolDef,
   w: number,
   h: number,
-  color: string
+  color: string,
+  fillColor?: string,
 ): SVGTemplateResult[] {
   const box = mapper(def, w, h, "box");
   const square = mapper(def, w, h, "square");
-  return def.parts.map((p) => partTemplate(p, p.space === "square" ? square : box, color));
+  return def.parts.map((p) => partTemplate(p, p.space === "square" ? square : box, color, fillColor));
 }
