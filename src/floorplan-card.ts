@@ -1,6 +1,7 @@
 import { planFinish } from "./wall-finish";
 import { windowPanes, paneOpening } from "./window-panes";
 import { gainMatrix, lightLayerPaints, overlayPaints } from "./light-layers";
+import { mediaSources } from "./media-source";
 import { followPositions } from "./follow-room";
 import { screenPaints } from "./screens";
 import { FurnitureModelCache } from "./furniture-model-cache";
@@ -314,6 +315,15 @@ function motionClass(p: { pulse?: boolean; flicker?: boolean }): string {
   return p.pulse ? "fp-pulse" : p.flicker ? "fp-flicker" : "";
 }
 const OVERLAY_FADE_MS = 600;
+/** Light-layer paints with their pictures resolved (media-source.ts); unresolved ones are left out. */
+function resolvedPaints<P extends { href: string }>(paints: readonly P[], pic: (href: string) => string | undefined): P[] {
+  const out: P[] = [];
+  for (const p of paints) {
+    const href = pic(p.href);
+    if (href) out.push(href === p.href ? p : { ...p, href });
+  }
+  return out;
+}
 /**
  * Light layers add with `mix-blend-mode: plus-lighter`. A browser without it
  * would draw the mostly-black pictures over the plan, so they are skipped.
@@ -368,6 +378,8 @@ export class FloorplanCard extends LitElement {
   private _overlayHiddenAt = new Map<string, number>();
   /** What the last render drew, handed from render() to updated(). */
   private _overlayFrame: { key: string; shown: boolean }[] = [];
+  /** A media-source picture has been resolved (media-source.ts): draw it. */
+  private readonly _onPictureResolved = (): void => { this.requestUpdate(); };
   private _overlayFadeTimer?: ReturnType<typeof setTimeout>;
   /** Fingers down on the plan (touch only), for the two-finger pinch. */
   private _touches = new Map<number, { x: number; y: number }>();
@@ -3061,7 +3073,12 @@ export class FloorplanCard extends LitElement {
     const renderHass = buildRenderHass(this.hass, this._renderEntities, this._replayController.historyService(), replayState.enabled, replayState.currentTime);
     const floors = getFloors(c);
     const active = this._activeFloor(c);
-    const bgImage = floorImage(active, hassDarkMode(this.hass));
+    // media-source:// pictures (media-source.ts) are swapped for a signed URL
+    // once Home Assistant has resolved them; until then they draw nothing.
+    const pic = (href: string | undefined): string | undefined => mediaSources.resolve(href, this.hass, this._onPictureResolved);
+    const bgImage0 = floorImage(active, hassDarkMode(this.hass));
+    const bgHref = pic(bgImage0?.href);
+    const bgImage = bgImage0 && bgHref ? { ...bgImage0, href: bgHref } : undefined;
     // Whole-plan display rotation (issue #33): the SVG rotates via one group
     // transform below; the HTML overlay remaps per point in _renderItem /
     // _renderText. Both must use the same mapping (rotatePlanPoint).
@@ -3451,7 +3468,7 @@ export class FloorplanCard extends LitElement {
               // Without plus-lighter (older WebViews) a mostly-black layer
               // would cover the plan: skip the layers rather than fail dark.
               if (!PLUS_LIGHTER) return nothing;
-              const paints = lightLayerPaints(active, c, renderHass, skyNow);
+              const paints = resolvedPaints(lightLayerPaints(active, c, renderHass, skyNow), pic);
               if (!paints.length) return nothing;
               return svg`<g class="fp-light-layers">
                 ${paints.map((p, i) => {
@@ -3486,8 +3503,11 @@ export class FloorplanCard extends LitElement {
               if (!ovs.some((o, k) => o.shown || fading[k])) return nothing;
               const fit = imageFitRatio(active.imageFit);
               return svg`<g class="fp-overlays">
-                ${ovs.map((o, k) => {
-                  if (!o.shown && !fading[k]) return nothing;
+                ${ovs.map((o0, k) => {
+                  if (!o0.shown && !fading[k]) return nothing;
+                  const href = pic(o0.href);
+                  if (!href) return nothing;
+                  const o = { ...o0, href, paints: resolvedPaints(o0.paints, pic) };
                   const mid = `${this._wallMaskId}-ov-${k}`;
                   return svg`<mask id=${mid} maskUnits="userSpaceOnUse" x="0" y="0" width=${c.width} height=${c.height} style="mask-type: alpha">
                       <image href=${o.href} x="0" y="0" width=${c.width} height=${c.height} preserveAspectRatio=${fit} />

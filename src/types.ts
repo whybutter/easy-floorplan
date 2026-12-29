@@ -2099,7 +2099,7 @@ export const FURNITURE_COLOR = "var(--fp-skin-furniture, #9e9e9e)";
  *   it does not fade them with height, since each was rendered at its own.
  */
 export interface FloorLightLayer {
-  /** URL of the light picture, same size and framing as the floor image. */
+  /** URL of the light picture, same size and framing as the floor image (`media-source://` allowed). */
   image: string;
   /** Entity whose state, brightness and colour drive this layer. */
   entity?: string;
@@ -2244,6 +2244,10 @@ export interface Floor {
   /**
    * Optional background image URL (e.g. `/local/floorplan.png` or an external
    * URL) drawn behind the elements — handy for tracing over a real floor plan.
+   * A `media-source://…` URL is resolved through Home Assistant to a signed
+   * link (media-source.ts), so a private picture need not sit in /local/,
+   * which anyone can fetch; the same goes for `imageDark`, every light
+   * layer's and overlay's `image`.
    */
   image?: string;
   /**

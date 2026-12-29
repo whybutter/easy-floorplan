@@ -182,7 +182,9 @@ the editor's **floor** controls; the card shows a switcher when there is more th
   (0 = north, 90 = east). Set it under **Project → Plan → Storey** using the **Vertical section** switch.
   See [Sunlight on a section](lighting.md#sunlight-on-a-section).
 - **`image`** — a background URL (e.g. `/local/floorplan.png`) drawn behind the elements,
-  for tracing over a real plan. **`imageOpacity`** (0–1, default 1) fades it.
+  for tracing over a real plan. A `media-source://` URL keeps the picture behind Home
+  Assistant's login (files under `/local/` are public); see
+  [media-source URLs](lighting.md#keeping-the-pictures-private-media-source-urls). **`imageOpacity`** (0–1, default 1) fades it.
 - **`imageFit`** — how that image maps onto the canvas, per floor so scans of differing
   resolutions can each choose:
 

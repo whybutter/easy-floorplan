@@ -1,4 +1,5 @@
 import { planFinish, sideLabel, wallTextures, finish } from "./wall-finish";
+import { mediaSources } from "./media-source";
 import { LitElement, html, css, svg, nothing, type TemplateResult, type PropertyValues } from "lit";
 import { customElement, property, state, query } from "lit/decorators.js";
 import { AREA_PROJECT_PAGES, PROJECT_PAGES, SELECTION_PAGES, type InspectorPage } from "./editor-navigation";
@@ -604,6 +605,8 @@ export class FloorplanCardEditor extends LitElement {
   private static _nextWallMaskId = 0;
   /** Unique mask id so multiple editor instances don't collide. */
   private readonly _wallMaskId = `fp-edit-wall-mask-${FloorplanCardEditor._nextWallMaskId++}`;
+  /** A media-source floor picture has been resolved (media-source.ts): draw it. */
+  private readonly _onPictureResolved = (): void => { this.requestUpdate(); };
 
   @property({ type: Boolean, attribute: false }) public localDevicesOnly = false;
   @property({ attribute: false }) public inheritedItemIdsByFloor: ReadonlyMap<string, ReadonlySet<string>> = new Map();
@@ -5667,7 +5670,10 @@ export class FloorplanCardEditor extends LitElement {
     const floor = this._floor();
     // The canvas follows HA's light/dark mode too, so what you trace over is
     // what the card will show (issue #366).
-    const bgImage = floorImage(floor, hassDarkMode(this.hass));
+    // A media-source:// picture draws once Home Assistant has signed it (media-source.ts).
+    const bgImage0 = floorImage(floor, hassDarkMode(this.hass));
+    const bgHref = mediaSources.resolve(bgImage0?.href, this.hass, this._onPictureResolved);
+    const bgImage = bgImage0 && bgHref ? { ...bgImage0, href: bgHref } : undefined;
     // Refilled by _renderItemOverlay: what the auto labels on show say.
     this._autoLabelSig = [];
     const floors = c.floors ?? [];

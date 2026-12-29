@@ -309,7 +309,7 @@ renderer's shadows, bounce light and the way light stops at a wall all stay exac
 
 | Field | Meaning |
 | --- | --- |
-| `image` | URL of the light-only picture. |
+| `image` | URL of the light-only picture, or a [`media-source://` URL](#keeping-the-pictures-private-media-source-urls). |
 | `entity` | The layer shows while this entity is `on`, scaled by its `brightness` and tinted by its `rgb_color` (normalised, so a dimmed red bulb is red and dim). Works for switches too (full strength). |
 | `state` | With `entity`: show while the entity is in this state (or any of a list) instead of `on`, at `intensity`, e.g. moonlight with `entity: sun.sun`, `state: below_horizon`. |
 | `range` | With a numeric `entity`: `[min, max]` — no light at or below `min`, full at `max`, linear between. For lamps that are not smart themselves but whose light a sensor sees, e.g. a room's lux sensor (feed it a template that reads 0 in daylight, since daylight is already the sun layers). |
@@ -339,6 +339,36 @@ renderer's shadows, bounce light and the way light stops at a wall all stay exac
   one). Lights and sun lamps that are not in a group go to a `base` group: that render is
   your `image`. Store them as JPEG; light-only pictures are mostly black and compress to
   50–150 kB at 2000 px.
+
+### Keeping the pictures private: media-source URLs
+
+Anything in `/config/www` is served at `/local/` to **anyone who can reach your Home
+Assistant, logged in or not**. A photo-real render of your home, room by room, is not
+something to leave there. Put the pictures in Home Assistant's media folder instead (for
+example `/media/micasa/` on a standard install) and give the card `media-source://` URLs:
+
+```yaml
+floors:
+  - id: ground
+    image: media-source://media_source/local/micasa/base.webp
+    lightLayers:
+      - { image: media-source://media_source/local/micasa/sky.webp, sun: sky }
+      - { image: media-source://media_source/local/micasa/kitchen.webp, entity: light.kitchen }
+```
+
+The card asks Home Assistant for each picture (`media_source/resolve_media`, the same call
+the media browser uses), which answers a logged-in dashboard with a short-lived signed link.
+
+- Works in `image`, `imageDark`, every `lightLayers` image, `overlays` images and the
+  overlays' own light layers. Plain URLs keep working alongside.
+- A picture is drawn once its link has arrived; until then that picture is left out
+  rather than shown broken.
+- Home Assistant signs a link for 24 hours. The card keeps each link for 23 hours and then
+  asks again, so it never asks on every redraw and the browser can keep the picture cached.
+- A picture that cannot be resolved (a typo, a missing file) is left out, and the card
+  tries again after a minute.
+- `local` in `media_source/local/` is the id of the media folder. If you configured
+  `media_dirs` in `configuration.yaml`, use that folder's name instead.
 
 ### Sun pictures placed in the sky
 
