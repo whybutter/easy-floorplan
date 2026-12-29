@@ -315,6 +315,7 @@ renderer's shadows, bounce light and the way light stops at a wall all stay exac
 | `range` | With a numeric `entity`: `[min, max]` — no light at or below `min`, full at `max`, linear between. For lamps that are not smart themselves but whose light a sensor sees, e.g. a room's lux sensor (feed it a template that reads 0 in daylight, since daylight is already the sun layers). |
 | `tint` | `false` keeps an entity layer white whatever colour the bulb reports. |
 | `sun` | A compass bearing (0 = north, 90 = east): a picture of the sun shining from there. The two pictures either side of the real sun share the weight, so the light slides from the morning picture to the afternoon one. `"sky"` is the diffuse daylight through the windows. |
+| `sun: { azimuth, elevation }` | A picture of the sun at that place in the sky, in degrees (azimuth 0 = north, 90 = east; elevation above the horizon). See [Sun pictures placed in the sky](#sun-pictures-placed-in-the-sky). |
 | `sun: moon` | Moonlight: the picture of a full moon high up, scaled by the moon's real height, its phase (new moon: nothing), how dark it is (none until the sun is down) and the clouds, worked out from your instance's location exactly as [moonlight](#moonlight) does. |
 | `intensity` | Multiplier, default 1. Above 1 brightens. |
 | `flicker` | `true` lets the light pulse gently (opacity wandering between about 65 % and 100 %), like a TV changing scenes or a fire. Off with reduced motion. |
@@ -338,6 +339,41 @@ renderer's shadows, bounce light and the way light stops at a wall all stay exac
   one). Lights and sun lamps that are not in a group go to a `base` group: that render is
   your `image`. Store them as JPEG; light-only pictures are mostly black and compress to
   50–150 kB at 2000 px.
+
+### Sun pictures placed in the sky
+
+A sun picture by bearing alone (`sun: 120`) knows where the light comes from but not how
+high the sun is: the same picture serves a low winter morning and a high summer one. If you
+render the sun at several places in the sky instead, give each its `azimuth` and
+`elevation`:
+
+```yaml
+    lightLayers:
+      - { image: /local/plan/sun_e_low.jpg,  sun: { azimuth: 100, elevation: 10 } }
+      - { image: /local/plan/sun_se_mid.jpg, sun: { azimuth: 140, elevation: 35 } }
+      - { image: /local/plan/sun_s_high.jpg, sun: { azimuth: 180, elevation: 60 } }
+      - { image: /local/plan/sun_sw_mid.jpg, sun: { azimuth: 220, elevation: 35 } }
+      - { image: /local/plan/sun_w_low.jpg,  sun: { azimuth: 260, elevation: 10 } }
+      - { image: /local/plan/sky.jpg, sun: sky }
+```
+
+- The card reads where the sun really is from `sun.sun` (`azimuth` and `elevation`) and
+  takes the **three pictures nearest it** on the sky, measured as the angle between the two
+  directions. Each gets a share in inverse proportion to its distance, so the light moves
+  smoothly as the sun crosses your grid of renders. Within half a degree of a picture, that
+  picture takes all of it.
+- **Nothing** is drawn while the sun is below the horizon, or while `sun.sun` reports no
+  usable position.
+- The pictures thin with [clouds](#clouds) like the bearing pictures, but they are **not**
+  faded by the sun's height: each picture already shows the sun at its own height.
+- With a pinned `sunBearing`, it stands in for the azimuth. The elevation is still the
+  real one while the sun is up; after sunset a pinned plan keeps a sun 35° high, so it stays
+  lit as a pinned plan always does, and clouds are ignored.
+- A floor can mix these with `sun: sky`, `sun: moon` and lamps. Bearing pictures
+  (`sun: 120`) keep working exactly as before; mixing both kinds of sun picture on one floor
+  works but adds two suns, so pick one kind.
+- Spread the pictures over the part of the sky the sun actually crosses at your latitude
+  through the year; a dozen or so covers it well.
 
 ### Things that come and go: overlays
 

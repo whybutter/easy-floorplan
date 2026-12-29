@@ -13,8 +13,8 @@
  * Pure functions only, so the node suite covers them; the card draws the
  * result (floorplan-card.ts, right after the floor image).
  */
-import type { Floor, FloorLightLayer, FloorOverlay, FloorplanCardConfig, RenderHass } from "./types";
-import { cloudCover, liveSunAttribute, MOON_STRENGTH, moonlightOf, sunBearingOf, sunlightStrengthOf, sunThroughCloud } from "./render";
+import type { Floor, FloorLightLayer, FloorOverlay, FloorplanCardConfig, FloorSunPosition, RenderHass } from "./types";
+import { cloudCover, liveSunAttribute, MOON_STRENGTH, moonlightOf, sunBearingOf, sunIsPinned, sunlightStrengthOf, sunThroughCloud } from "./render";
 
 /** What the card paints for one layer: the picture and its RGB gain. */
 export interface LightLayerPaint {
@@ -80,6 +80,82 @@ export function sunLayerWeights(bearings: readonly number[], bearing: number): n
   w[(bearingGap(sb, lo.b) <= bearingGap(sb, hi.b) ? lo : hi).i] = 1;
   return w;
 }
+
+/** A layer's `sun` as a place in the sky, when it is one ({ azimuth, elevation }, both finite). */
+export function sunPositionOf(sun: FloorLightLayer["sun"]): FloorSunPosition | undefined {
+  if (!sun || typeof sun !== "object") return undefined;
+  const az = Number(sun.azimuth);
+  const el = Number(sun.elevation);
+  return Number.isFinite(az) && Number.isFinite(el) ? { azimuth: az, elevation: el } : undefined;
+}
+
+const RAD = Math.PI / 180;
+
+/** Angle on the sky between two directions (great-circle distance), degrees 0..180. */
+export function skyAngle(a: FloorSunPosition, b: FloorSunPosition): number {
+  const e1 = a.elevation * RAD, e2 = b.elevation * RAD;
+  const dAz = (a.azimuth - b.azimuth) * RAD;
+  // Haversine rather than the spherical law of cosines: it stays exact for
+  // the small angles that decide whether the sun sits on a picture.
+  const h = Math.sin((e2 - e1) / 2) ** 2 + Math.cos(e1) * Math.cos(e2) * Math.sin(dAz / 2) ** 2;
+  return 2 * Math.asin(Math.min(1, Math.sqrt(h))) / RAD;
+}
+
+/** Within this angle of a picture's sun, that picture takes all the weight. */
+export const SUN_SNAP_DEG = 0.5;
+
+/**
+ * How much each sun picture placed in the sky contributes for the sun at
+ * `sun`, summing to 1 (or all 0 with no pictures).
+ *
+ * The three pictures nearest the real sun, by angle on the sky, share the
+ * weight in inverse proportion to their distance, so the light moves
+ * smoothly as the sun crosses the grid of renders; one within
+ * {@link SUN_SNAP_DEG} takes all of it (and keeps 1/d from blowing up).
+ * Whether the sun is up at all, and the clouds, are the caller's business.
+ * Returned in the order given.
+ */
+export function sunPositionWeights(pictures: readonly FloorSunPosition[], sun: FloorSunPosition): number[] {
+  const w = new Array<number>(pictures.length).fill(0);
+  if (!pictures.length) return w;
+  const near = pictures.map((p, i) => ({ i, d: skyAngle(p, sun) })).sort((a, b) => a.d - b.d).slice(0, 3);
+  if (near[0].d <= SUN_SNAP_DEG) {
+    w[near[0].i] = 1;
+    return w;
+  }
+  const inv = near.map((n) => 1 / n.d);
+  const total = inv.reduce((a, b) => a + b, 0);
+  near.forEach((n, k) => { w[n.i] = inv[k] / total; });
+  return w;
+}
+
+/**
+ * Where the sun is for the sky-placed pictures, or undefined when there is
+ * no sun to draw (below the horizon, or sun.sun unreadable).
+ *
+ * A pinned `sunBearing` stands in for the azimuth, as it does for bearing
+ * pictures, and like them the plan then keeps its sun: the real elevation is
+ * used while the sun is up, and a mid-height sun (PINNED_ELEVATION) once it
+ * has set, so a pinned plan is never dark for want of a sky it declined to
+ * follow.
+ */
+export function sunPositionNow(
+  cfg: Pick<FloorplanCardConfig, "sunBearing">,
+  sun: { azimuth?: unknown; elevation?: unknown } | undefined,
+): FloorSunPosition | undefined {
+  const el = liveSunAttribute(sun?.elevation);
+  if (sunIsPinned(cfg)) {
+    return { azimuth: cfg.sunBearing as number, elevation: el !== undefined && el > 0 ? el : PINNED_ELEVATION };
+  }
+  const az = liveSunAttribute(sun?.azimuth);
+  // Unlike the bearing pictures there is no safe default here: a guessed
+  // place in the sky would pick a definite picture and look deliberate.
+  if (az === undefined || el === undefined || el <= 0) return undefined;
+  return { azimuth: az, elevation: el };
+}
+
+/** The elevation a pinned plan's sky-placed sun keeps after sunset. */
+export const PINNED_ELEVATION = 35;
 
 function intensityOf(layer: FloorLightLayer): number {
   const k = Number(layer.intensity);
@@ -149,6 +225,16 @@ export function lightLayerPaints(
   const sunIdx = layers.map((l, i) => (typeof l.sun === "number" && Number.isFinite(l.sun) ? i : -1)).filter((i) => i >= 0);
   const weights = sunLayerWeights(sunIdx.map((i) => layers[i].sun as number), sunBearingOf(cfg, sun?.azimuth));
   const sunWeight = new Map(sunIdx.map((i, k) => [i, weights[k]]));
+  // Pictures placed in the sky ({ azimuth, elevation }): weighted by where
+  // the sun really is, nothing at night, thinned by clouds but not faded by
+  // height — each picture already shows the sun at its own height.
+  const posIdx = layers.map((l, i) => (sunPositionOf(l.sun) ? i : -1)).filter((i) => i >= 0);
+  if (posIdx.length) {
+    const now = sunPositionNow(cfg, sun);
+    const pw = now ? sunPositionWeights(posIdx.map((i) => sunPositionOf(layers[i].sun)!), now) : posIdx.map(() => 0);
+    posIdx.forEach((i, k) => sunWeight.set(i, pw[k]));
+  }
+  const skyPlaced = new Set(posIdx);
   // The moon's share (0..1): above the horizon, how full, how dark, how
   // clear — the card's own moonlight maths (render.ts), without its strength
   // cap, since the picture already holds a full moon's light.
@@ -170,6 +256,9 @@ export function lightLayerPaints(
       gain = [k, k, k];
     } else if (l.sun === "sky") {
       const k = strength * intensityOf(l);
+      gain = [k, k, k];
+    } else if (skyPlaced.has(i)) {
+      const k = direct * (sunWeight.get(i) ?? 0) * intensityOf(l);
       gain = [k, k, k];
     } else if (sunWeight.has(i)) {
       const k = strength * direct * (sunWeight.get(i) ?? 0) * intensityOf(l);

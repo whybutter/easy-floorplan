@@ -2093,6 +2093,10 @@ export const FURNITURE_COLOR = "var(--fp-skin-furniture, #9e9e9e)";
  *   the plan's own sunlight does.
  * - With `sun: "sky"`: diffuse daylight through the windows; follows the
  *   sun's height only.
+ * - With `sun: { azimuth, elevation }`: a picture of the sun at that place in
+ *   the sky. The card weights the three pictures nearest the real sun (by
+ *   angle on the sky), thins them with the clouds and draws none at night;
+ *   it does not fade them with height, since each was rendered at its own.
  */
 export interface FloorLightLayer {
   /** URL of the light picture, same size and framing as the floor image. */
@@ -2115,8 +2119,10 @@ export interface FloorLightLayer {
    * Sun direction this picture was rendered for, `"sky"` for daylight, or
    * `"moon"` for moonlight: scaled by the moon's real height, phase, the dark
    * and the clouds, from the instance's location (as `moonlight` does).
+   * `{ azimuth, elevation }` places the picture's sun in the sky rather than
+   * on the compass alone; see {@link FloorSunPosition}.
    */
-  sun?: number | "sky" | "moon";
+  sun?: number | "sky" | "moon" | FloorSunPosition;
   /**
    * Strength multiplier, default 1. Above 1 brightens a faint render. A layer
    * with neither `entity` nor `sun` is always on at this strength (a faint
@@ -2137,6 +2143,17 @@ export interface FloorLightLayer {
    * Off with reduced motion (shown steady).
    */
   pulse?: boolean;
+}
+
+/**
+ * Where the sun stood for a sun picture rendered at a place in the sky
+ * (see {@link FloorLightLayer.sun}), in degrees.
+ */
+export interface FloorSunPosition {
+  /** Compass bearing, 0 = north, 90 = east (as `sun.sun`'s `azimuth`). */
+  azimuth: number;
+  /** Height above the horizon, 0..90 (as `sun.sun`'s `elevation`). */
+  elevation: number;
 }
 
 /**

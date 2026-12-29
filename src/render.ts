@@ -7962,7 +7962,7 @@ export function lightLayerWatch(floor: Pick<Floor, "lightLayers" | "overlays">):
   }
   for (const l of all) {
     if (l?.entity) entities.push(l.entity);
-    if (l && (l.sun === "sky" || l.sun === "moon" || typeof l.sun === "number")) sun = true;
+    if (l && (l.sun === "sky" || l.sun === "moon" || typeof l.sun === "number" || (typeof l.sun === "object" && l.sun !== null))) sun = true;
   }
   return { entities, sun };
 }

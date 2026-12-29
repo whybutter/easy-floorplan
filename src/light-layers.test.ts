@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { MOON_STRENGTH, moonlightOf } from "./render";
-import { bearingGap, entityLayerGain, gainMatrix, lightLayerPaints, lightLayerWatch, overlayPaints, overlayShown, sunLayerWeights } from "./light-layers";
+import { MOON_STRENGTH, moonlightOf, sunlightStrengthOf } from "./render";
+import { bearingGap, entityLayerGain, gainMatrix, lightLayerPaints, lightLayerWatch, overlayPaints, overlayShown, PINNED_ELEVATION, skyAngle, sunLayerWeights, sunPositionNow, sunPositionWeights } from "./light-layers";
 
 const st = (state: string, attributes: Record<string, unknown> = {}) => ({ state, attributes });
 
@@ -183,5 +183,96 @@ describe("flicker", () => {
   it("marks a pulsing layer, and pulse wins over flicker", () => {
     const out = lightLayerPaints({ lightLayers: [{ image: "red.jpg", entity: "lock.car", state: "unlocked", pulse: true, flicker: true }] }, {}, { states: { "lock.car": st("unlocked") } } as never);
     expect(out).toEqual([{ href: "red.jpg", gain: [1, 1, 1], pulse: true }]);
+  });
+});
+
+describe("sun pictures placed in the sky (azimuth and elevation)", () => {
+  const P = (azimuth: number, elevation: number) => ({ azimuth, elevation });
+  it("measures the angle on the sky, not on the compass", () => {
+    expect(skyAngle(P(90, 0), P(180, 0))).toBeCloseTo(90);
+    expect(skyAngle(P(0, 90), P(123, 90))).toBeCloseTo(0);
+    // Near the zenith a big azimuth step is a small step on the sky.
+    expect(skyAngle(P(0, 80), P(180, 80))).toBeCloseTo(20);
+    expect(skyAngle(P(350, 30), P(10, 30))).toBeCloseTo(skyAngle(P(0, 30), P(20, 30)));
+  });
+  it("shares between the three nearest pictures by inverse distance, summing to 1", () => {
+    const pics = [P(90, 20), P(180, 50), P(270, 20), P(135, 30), P(0, 10)];
+    const sun = P(140, 35);
+    const w = sunPositionWeights(pics, sun);
+    expect(w.reduce((a, b) => a + b, 0)).toBeCloseTo(1);
+    expect(w.filter((x) => x > 0)).toHaveLength(3);
+    const d = pics.map((p) => skyAngle(p, sun));
+    const near = d.map((x, i) => ({ x, i })).sort((a, b) => a.x - b.x).slice(0, 3);
+    const inv = near.map((n) => 1 / n.x);
+    const tot = inv.reduce((a, b) => a + b, 0);
+    near.forEach((n, k) => expect(w[n.i]).toBeCloseTo(inv[k] / tot));
+    // The far ones get nothing.
+    expect(w[4]).toBe(0);
+    // The nearest gets the most.
+    expect(w[3]).toBeGreaterThan(w[0]);
+  });
+  it("gives a picture all the weight when the sun is within half a degree of it", () => {
+    expect(sunPositionWeights([P(90, 20), P(180, 50)], P(180.3, 50.2))).toEqual([0, 1]);
+  });
+  it("uses all pictures when there are fewer than three", () => {
+    const w = sunPositionWeights([P(90, 30), P(270, 30)], P(180, 30));
+    expect(w[0]).toBeCloseTo(0.5);
+    expect(w[1]).toBeCloseTo(0.5);
+    expect(sunPositionWeights([], P(0, 10))).toEqual([]);
+  });
+  it("has no sun below the horizon or without a reading; a pinned bearing keeps one", () => {
+    expect(sunPositionNow({}, { azimuth: 300, elevation: -3 })).toBeUndefined();
+    expect(sunPositionNow({}, { azimuth: 300 })).toBeUndefined();
+    expect(sunPositionNow({}, { azimuth: 200, elevation: 40 })).toEqual(P(200, 40));
+    expect(sunPositionNow({ sunBearing: 120 }, { azimuth: 200, elevation: 40 })).toEqual(P(120, 40));
+    expect(sunPositionNow({ sunBearing: 120 }, { azimuth: 300, elevation: -10 })).toEqual(P(120, PINNED_ELEVATION));
+  });
+
+  const floor = {
+    lightLayers: [
+      { image: "e.jpg", sun: { azimuth: 90, elevation: 20 } },
+      { image: "s.jpg", sun: { azimuth: 180, elevation: 50 } },
+      { image: "w.jpg", sun: { azimuth: 270, elevation: 20 } },
+      { image: "b.jpg", sun: 180 },
+      { image: "sky.jpg", sun: "sky" as const },
+    ],
+  };
+  const hassAt = (azimuth: number, elevation: number, extra: Record<string, unknown> = {}) =>
+    ({ states: { "sun.sun": st(elevation > 0 ? "above_horizon" : "below_horizon", { azimuth, elevation }), ...extra } }) as never;
+
+  it("draws the picture the sun sits on at full strength, not faded by height; bearing and sky layers mix in", () => {
+    // Low sun, where the bearing pictures are faded by height.
+    const floorLow = { lightLayers: floor.lightLayers.map((l, i) => (i === 0 ? { ...l, sun: { azimuth: 90, elevation: 2 } } : l)) };
+    const p = lightLayerPaints(floorLow, {}, hassAt(90, 2));
+    const e = p.find((x) => x.href === "e.jpg")!;
+    expect(e.gain[0]).toBeCloseTo(1);
+    expect(p.find((x) => x.href === "s.jpg")).toBeUndefined();
+    // A bearing picture next to it keeps today's behaviour (faded by height).
+    const strength = sunlightStrengthOf({}, 2);
+    expect(strength).toBeLessThan(1);
+    const b = p.find((x) => x.href === "b.jpg")!;
+    expect(b.gain[0]).toBeCloseTo(strength);
+    expect(p.some((x) => x.href === "sky.jpg")).toBe(true);
+  });
+  it("draws none of them at night", () => {
+    const p = lightLayerPaints(floor, {}, hassAt(0, -15));
+    expect(p.filter((x) => ["e.jpg", "s.jpg", "w.jpg"].includes(x.href))).toEqual([]);
+  });
+  it("thins them with clouds", () => {
+    const clear = lightLayerPaints(floor, { cloudCoverEntity: "sensor.cc" }, hassAt(90, 20, { "sensor.cc": st("0") }));
+    const cloudy = lightLayerPaints(floor, { cloudCoverEntity: "sensor.cc" }, hassAt(90, 20, { "sensor.cc": st("100") }));
+    const g = (ps: typeof clear) => ps.find((x) => x.href === "e.jpg")!.gain[0];
+    expect(g(cloudy)).toBeLessThan(g(clear));
+    expect(g(cloudy)).toBeCloseTo(0.25);
+  });
+  it("scales by intensity, and a malformed position draws nothing", () => {
+    const p = lightLayerPaints({ lightLayers: [
+      { image: "a.jpg", sun: { azimuth: 90, elevation: 20 }, intensity: 0.5 },
+      { image: "bad.jpg", sun: { azimuth: 90 } as never },
+    ] }, {}, hassAt(90, 20));
+    expect(p).toEqual([{ href: "a.jpg", gain: [0.5, 0.5, 0.5] }]);
+  });
+  it("subscribes to sun.sun", () => {
+    expect(lightLayerWatch({ lightLayers: [{ image: "a", sun: { azimuth: 1, elevation: 2 } }] }).sun).toBe(true);
   });
 });

@@ -198,8 +198,9 @@ walls. Note the card is still stretched into whatever box the dashboard gives it
 distorted anyway.
 
 - **`lightLayers`** — pictures of light added on top of `image`, for a background rendered
-  from a 3D model: one per lamp (`entity`), a few for the sun (`sun: <bearing>`) and one for
-  the sky (`sun: "sky"`). See [Rendered light layers](lighting.md#rendered-light-layers).
+  from a 3D model: one per lamp (`entity`), a few for the sun (`sun: <bearing>`, or
+  `sun: { azimuth, elevation }` for pictures placed in the sky) and one for the sky
+  (`sun: "sky"`). See [Rendered light layers](lighting.md#rendered-light-layers).
 - **`overlays`** — cut-outs of things that come and go (a car on the driveway, a door
   drawn open), shown while an entity is in a given state and lit by their own light
   layers. See [Things that come and go](lighting.md#things-that-come-and-go-overlays).
